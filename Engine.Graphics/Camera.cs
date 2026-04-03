@@ -104,7 +104,7 @@ public class Camera
         {
             if (_projectionMatrix == null)
             {
-                _projectionMatrix = Matrix4.CreatePerspectiveFieldOfView(_fov, _aspectRatio, _nearPlane, _farPlane);
+                _projectionMatrix = Matrix4.CreatePerspectiveFieldOfViewReversedZ(_fov, _aspectRatio, _nearPlane, _farPlane);
             }
             return _projectionMatrix.Value;
         }

@@ -11,6 +11,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Engine.Graphics", "Engine.G
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Engine.Renderer", "Engine.Renderer\Engine.Renderer.csproj", "{AEE9BB6C-57C2-4C87-855E-E402A56C2813}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Engine.RHI", "Engine.RHI\Engine.RHI.csproj", "{0F5F82F7-8E73-4C45-98B3-7A9B25B7E8F0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Engine.RHI.Vulkan", "Engine.RHI.Vulkan\Engine.RHI.Vulkan.csproj", "{91E7A71D-6E3A-4D99-8A6A-6D3F69FEEA1E}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Engine.Content", "Engine.Content\Engine.Content.csproj", "{9A796CA2-3107-4EA8-B47F-F0137D75FDC9}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Engine.Physics", "Engine.Physics\Engine.Physics.csproj", "{A5E1F944-1A39-44F8-962C-C62F9727FFE2}"
@@ -42,6 +46,14 @@ Global
 		{AEE9BB6C-57C2-4C87-855E-E402A56C2813}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{AEE9BB6C-57C2-4C87-855E-E402A56C2813}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{AEE9BB6C-57C2-4C87-855E-E402A56C2813}.Release|Any CPU.Build.0 = Release|Any CPU
+		{0F5F82F7-8E73-4C45-98B3-7A9B25B7E8F0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{0F5F82F7-8E73-4C45-98B3-7A9B25B7E8F0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{0F5F82F7-8E73-4C45-98B3-7A9B25B7E8F0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{0F5F82F7-8E73-4C45-98B3-7A9B25B7E8F0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{91E7A71D-6E3A-4D99-8A6A-6D3F69FEEA1E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{91E7A71D-6E3A-4D99-8A6A-6D3F69FEEA1E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{91E7A71D-6E3A-4D99-8A6A-6D3F69FEEA1E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{91E7A71D-6E3A-4D99-8A6A-6D3F69FEEA1E}.Release|Any CPU.Build.0 = Release|Any CPU
 		{9A796CA2-3107-4EA8-B47F-F0137D75FDC9}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
 		{9A796CA2-3107-4EA8-B47F-F0137D75FDC9}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{9A796CA2-3107-4EA8-B47F-F0137D75FDC9}.Release|Any CPU.ActiveCfg = Release|Any CPU

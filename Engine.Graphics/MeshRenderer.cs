@@ -1,6 +1,5 @@
 using Engine.Core;
 using Engine.Math;
-using Engine.Renderer;
 
 namespace Engine.Graphics;
 
@@ -8,7 +7,7 @@ public class MeshRenderer : Component
 {
     private Mesh? _mesh;
     private Material? _material;
-    private Shader? _defaultShader;
+    private string _materialHash = string.Empty;
 
     public Mesh? Mesh
     {
@@ -22,40 +21,10 @@ public class MeshRenderer : Component
         set => _material = value;
     }
 
-    public void Render(Matrix4 viewProjection)
+    public string MaterialHash
     {
-        if (_mesh == null || Transform == null)
-            return;
-
-        var material = _material;
-        if (material == null)
-        {
-            if (_defaultShader == null)
-                return;
-            material = new Material
-            {
-                Shader = _defaultShader,
-                Color = new Engine.Math.Vector4(1.0f, 1.0f, 1.0f, 1.0f)
-            };
-        }
-
-        material.Apply();
-
-        if (material.Shader != null)
-        {
-            Matrix4 modelMatrix = Transform.WorldMatrix;
-            Matrix4 mvp = viewProjection * modelMatrix;
-
-            material.Shader.SetMatrix4("uModel", modelMatrix);
-            material.Shader.SetMatrix4("uMVP", mvp);
-        }
-
-        _mesh.Draw();
-    }
-
-    public void SetDefaultShader(Shader shader)
-    {
-        _defaultShader = shader;
+        get => _materialHash;
+        set => _materialHash = value ?? string.Empty;
     }
 }
 

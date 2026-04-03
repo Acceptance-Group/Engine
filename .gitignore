@@ -56,3 +56,4 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+Engine.Editor/runtimes/linux-x64/native/libslang-llvm.so

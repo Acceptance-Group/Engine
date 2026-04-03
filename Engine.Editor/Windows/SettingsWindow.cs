@@ -1,14 +1,14 @@
 using System;
 using ImGuiNET;
 using Engine.Graphics;
-using Engine.Physics;
 
 namespace Engine.Editor;
 
-public class SettingsWindow
+public sealed class SettingsWindow
 {
     private readonly EditorApplication _editor;
-    private bool _showWindow = true;
+
+    public bool Visible { get; set; } = true;
 
     public SettingsWindow(EditorApplication editor)
     {
@@ -17,35 +17,26 @@ public class SettingsWindow
 
     public void Render()
     {
-        if (!_showWindow)
+        if (!Visible)
             return;
 
-        if (ImGui.Begin("Settings", ref _showWindow))
+        bool visible = Visible;
+        if (ImGui.Begin("Settings", ref visible))
         {
-            if (ImGui.CollapsingHeader("Rendering"))
-            {
-                int pipeline = (int)_editor.RenderingPipeline;
-                string[] pipelines = { "Default Rendering Pipeline", "Path Traced Rendering Pipeline" };
-                ImGui.PushItemWidth(-1f);
-                if (ImGui.Combo("##HiddenLabel", ref pipeline, pipelines, pipelines.Length))
-                {
-                    _editor.RenderingPipeline = (EditorApplication.RenderingPipelineType)pipeline;
-                    if (_editor.PathTracingSettings != null)
-                    {
-                        _editor.PathTracingSettings.Enabled = (pipeline == 1);
-                    }
-                }
-                ImGui.PopItemWidth();
-            }
+            Visible = visible;
 
-            bool shadowsEnabled = _editor.RenderingPipeline == EditorApplication.RenderingPipelineType.Default;
-            if (shadowsEnabled)
-            {
-                if (ImGui.CollapsingHeader("Shadows"))
+            if (ImGui.CollapsingHeader("Shadows"))
             {
                 var shadowSettings = _editor.ShadowSettings;
                 if (shadowSettings != null)
                 {
+                    int preset = (int)shadowSettings.Preset;
+                    string[] presets = { "Off", "Low", "Medium", "High", "Epic" };
+                    if (ImGui.Combo("Shadow Preset", ref preset, presets, presets.Length))
+                    {
+                        shadowSettings.ApplyPreset((ShadowPreset)preset);
+                    }
+
                     bool enabled = shadowSettings.Enabled;
                     if (ImGui.Checkbox("Enable Shadows", ref enabled))
                     {
@@ -59,15 +50,9 @@ public class SettingsWindow
                     }
 
                     float depthBias = shadowSettings.DepthBias;
-                    if (ImGui.SliderFloat("Depth Bias", ref depthBias, 0.0f, 0.1f))
+                    if (ImGui.SliderFloat("Depth Bias", ref depthBias, 0.0f, 0.01f))
                     {
                         shadowSettings.DepthBias = depthBias;
-                    }
-
-                    float normalBias = shadowSettings.NormalBias;
-                    if (ImGui.SliderFloat("Normal Bias", ref normalBias, 0.0f, 0.1f))
-                    {
-                        shadowSettings.NormalBias = normalBias;
                     }
 
                     float shadowDistance = shadowSettings.ShadowDistance;
@@ -82,78 +67,40 @@ public class SettingsWindow
                         shadowSettings.ShadowOpacity = shadowOpacity;
                     }
 
-                    ImGui.Separator();
-
-                    bool softShadows = shadowSettings.SoftShadows;
-                    if (ImGui.Checkbox("Soft Shadows", ref softShadows))
+                    float lightSize = shadowSettings.LightSize;
+                    if (ImGui.SliderFloat("Light Size (texels)", ref lightSize, 0.0f, 64.0f))
                     {
-                        shadowSettings.SoftShadows = softShadows;
+                        shadowSettings.LightSize = lightSize;
                     }
 
-                    if (softShadows)
+                    float contrast = shadowSettings.ShadowContrast;
+                    if (ImGui.SliderFloat("Shadow Contrast", ref contrast, 0.5f, 2.0f))
                     {
-                        int quality = (int)shadowSettings.Quality;
-                        string[] qualities = { "Low", "Medium", "High", "Ultra", "Cinematic" };
-                        if (ImGui.Combo("Shadow Quality", ref quality, qualities, qualities.Length))
-                        {
-                            shadowSettings.Quality = (ShadowQuality)quality;
-                        }
+                        shadowSettings.ShadowContrast = contrast;
                     }
 
-                    ImGui.Separator();
-
-                    bool useCascaded = shadowSettings.UseCascadedShadowMaps;
-                    if (ImGui.Checkbox("Use Cascaded Shadow Maps", ref useCascaded))
+                    float ambientInShadow = shadowSettings.AmbientInShadow;
+                    if (ImGui.SliderFloat("Ambient In Shadow", ref ambientInShadow, 0.0f, 1.0f))
                     {
-                        shadowSettings.UseCascadedShadowMaps = useCascaded;
+                        shadowSettings.AmbientInShadow = ambientInShadow;
                     }
 
-                    if (useCascaded)
+                    float ssaoStrength = shadowSettings.SsaoStrength;
+                    if (ImGui.SliderFloat("SSAO Strength", ref ssaoStrength, 0.0f, 1.0f))
                     {
-                        int cascadeCount = shadowSettings.CascadeCount;
-                        if (ImGui.SliderInt("Cascade Count", ref cascadeCount, 1, 8))
-                        {
-                            shadowSettings.CascadeCount = cascadeCount;
-                        }
-
-                        float blendArea = shadowSettings.CascadeBlendArea;
-                        if (ImGui.SliderFloat("Cascade Blend Area", ref blendArea, 0.0f, 0.2f))
-                        {
-                            shadowSettings.CascadeBlendArea = blendArea;
-                        }
-
-                        ImGui.Text("Cascade Splits:");
-                        var splits = shadowSettings.CascadeSplits;
-                        for (int i = 0; i < cascadeCount && i < splits.Length; i++)
-                        {
-                            float split = splits[i];
-                            string label = $"Split {i}";
-                            if (ImGui.SliderFloat(label, ref split, 0.0f, 1.0f))
-                            {
-                                splits[i] = split;
-                            }
-                        }
-                    }
-                }
-                }
-            }
-
-            if (ImGui.CollapsingHeader("Physics"))
-            {
-                var physicsWorld = _editor.PhysicsWorld;
-                if (physicsWorld != null)
-                {
-                    var gravity = physicsWorld.Gravity;
-                    System.Numerics.Vector3 gravityVec = new System.Numerics.Vector3(gravity.X, gravity.Y, gravity.Z);
-                    if (ImGui.DragFloat3("Gravity", ref gravityVec))
-                    {
-                        physicsWorld.Gravity = new Engine.Math.Vector3(gravityVec.X, gravityVec.Y, gravityVec.Z);
+                        shadowSettings.SsaoStrength = ssaoStrength;
                     }
 
-                    bool showDebug = _editor.ShowPhysicsDebug;
-                    if (ImGui.Checkbox("Show Physics Debug", ref showDebug))
+                    float blendArea = shadowSettings.CascadeBlendArea;
+                    if (ImGui.SliderFloat("Cascade Blend Area", ref blendArea, 0.0f, 0.25f))
                     {
-                        _editor.ShowPhysicsDebug = showDebug;
+                        shadowSettings.CascadeBlendArea = blendArea;
+                    }
+
+                    int maxLights = _editor.ClusterMaxLightsPerCluster;
+                    if (ImGui.SliderInt("Max Lights Per Cluster", ref maxLights, 8, 1024))
+                    {
+                        _editor.ClusterMaxLightsPerCluster = maxLights;
                     }
                 }
             }
@@ -191,57 +138,55 @@ public class SettingsWindow
                 }
             }
 
-            bool pathTracingEnabled = _editor.RenderingPipeline == EditorApplication.RenderingPipelineType.PathTraced;
-            if (pathTracingEnabled)
+            if (ImGui.CollapsingHeader("Ray Tracing"))
             {
-                if (_editor.PathTracingSettings != null)
+                var rt = _editor.RayTracingSettings;
+                if (rt != null)
                 {
-                    _editor.PathTracingSettings.Enabled = true;
-                }
-                
-                if (ImGui.CollapsingHeader("Path Tracing"))
-                {
-                    var ptSettings = _editor.PathTracingSettings;
-                    if (ptSettings != null)
+                    int mode = (int)rt.Mode;
+                    string[] modes = { "Off", "Hardware" };
+                    if (ImGui.Combo("Mode", ref mode, modes, modes.Length))
                     {
+                        rt.Mode = (RayTracingMode)mode;
+                    }
 
-                        bool enableDirectLight = ptSettings.EnableDirectLight;
-                        if (ImGui.Checkbox("Enable Direct Light", ref enableDirectLight))
-                        {
-                            ptSettings.EnableDirectLight = enableDirectLight;
-                        }
+                    bool rtShadows = rt.EnableRayTracedShadows;
+                    if (ImGui.Checkbox("Ray Traced Shadows", ref rtShadows))
+                    {
+                        rt.EnableRayTracedShadows = rtShadows;
+                    }
 
-                        bool enableShadows = ptSettings.EnableShadows;
-                        if (ImGui.Checkbox("Enable Shadows", ref enableShadows))
-                        {
-                            ptSettings.EnableShadows = enableShadows;
-                        }
+                    bool rtReflections = rt.EnableRayTracedReflections;
+                    if (ImGui.Checkbox("Ray Traced Reflections", ref rtReflections))
+                    {
+                        rt.EnableRayTracedReflections = rtReflections;
+                    }
+                }
+            }
 
-                        bool enableReflections = ptSettings.EnableReflections;
-                        if (ImGui.Checkbox("Enable Reflections", ref enableReflections))
-                        {
-                            ptSettings.EnableReflections = enableReflections;
-                        }
+            if (ImGui.CollapsingHeader("Global Illumination"))
+            {
+                var gi = _editor.GlobalIlluminationSettings;
+                if (gi != null)
+                {
+                    int mode = (int)gi.Mode;
+                    string[] modes = { "Off", "SSGI", "Ray Traced" };
+                    if (ImGui.Combo("Mode", ref mode, modes, modes.Length))
+                    {
+                        gi.Mode = (GlobalIlluminationMode)mode;
+                    }
 
-                        ImGui.Separator();
+                    int quality = (int)gi.Quality;
+                    string[] qualities = { "Low", "Medium", "High", "Ultra" };
+                    if (ImGui.Combo("Quality", ref quality, qualities, qualities.Length))
+                    {
+                        gi.Quality = (GlobalIlluminationQuality)quality;
+                    }
 
-                        int rayDepth = ptSettings.RayDepth;
-                        if (ImGui.SliderInt("Ray Depth", ref rayDepth, 1, 32))
-                        {
-                            ptSettings.RayDepth = rayDepth;
-                        }
-
-                        int spp = ptSettings.SamplesPerPixel;
-                        if (ImGui.SliderInt("Samples Per Pixel", ref spp, 1, 16))
-                        {
-                            ptSettings.SamplesPerPixel = spp;
-                        }
-
-                        int maxSamples = ptSettings.MaxSamples;
-                        if (ImGui.SliderInt("Max Samples", ref maxSamples, 64, 4096))
-                        {
-                            ptSettings.MaxSamples = maxSamples;
-                        }
+                    float intensity = gi.Intensity;
+                    if (ImGui.SliderFloat("Intensity", ref intensity, 0.0f, 4.0f))
+                    {
+                        gi.Intensity = intensity;
                     }
                 }
             }
@@ -274,7 +219,7 @@ public class SettingsWindow
                         int samples = ppSettings.MotionBlurSampleCount;
                         if (ImGui.SliderInt("Sample Count", ref samples, 4, 32))
                         {
-                            ppSettings.MotionBlurSampleCount = System.Math.Clamp(samples, 4, 32);
+                            ppSettings.MotionBlurSampleCount = global::System.Math.Clamp(samples, 4, 32);
                         }
 
                         float maxDistance = ppSettings.MotionBlurMaxSampleDistance;
@@ -393,11 +338,4 @@ public class SettingsWindow
         }
         ImGui.End();
     }
-
-    public bool IsVisible
-    {
-        get => _showWindow;
-        set => _showWindow = value;
-    }
 }
-

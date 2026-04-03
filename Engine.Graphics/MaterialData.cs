@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Engine.Math;
 
 namespace Engine.Graphics;
@@ -19,8 +20,40 @@ public class MaterialData
     public string? DiffuseMapPath { get; set; }
     public string? SpecularMapPath { get; set; }
     public string? NormalMapPath { get; set; }
+    public string? MetallicMapPath { get; set; }
+    public string? RoughnessMapPath { get; set; }
+    public string? OcclusionMapPath { get; set; }
+    public string? EmissiveMapPath { get; set; }
     public Vector2 UVScale { get; set; } = Vector2.One;
     public Vector2 UVOffset { get; set; } = Vector2.Zero;
+
+    [JsonIgnore]
+    public Vector4 BaseColor
+    {
+        get => DiffuseColor;
+        set => DiffuseColor = value;
+    }
+
+    [JsonIgnore]
+    public Vector4 EmissiveColor
+    {
+        get => EmissionColor;
+        set => EmissionColor = value;
+    }
+
+    [JsonIgnore]
+    public float Reflectance
+    {
+        get => Specular;
+        set => Specular = value;
+    }
+
+    [JsonIgnore]
+    public float Smoothness
+    {
+        get => 1.0f - Roughness;
+        set => Roughness = 1.0f - value;
+    }
 
     public void Save(string filePath)
     {

@@ -4,6 +4,7 @@ using Engine.Core;
 
 namespace Engine.Renderer;
 
+// Variance Shadow Map - stores depth moments (depth, depth^2) for soft shadows
 public class ShadowMap : Disposable
 {
     private readonly uint _framebuffer;
@@ -20,19 +21,21 @@ public class ShadowMap : Disposable
         _framebuffer = (uint)GL.GenFramebuffer();
         GL.BindFramebuffer(FramebufferTarget.Framebuffer, _framebuffer);
 
+        // RG32F: R = exp(depth), G = exp(depth^2) (for EVSM moment storage)
+        // EVSM uses exponential moments for better numerical stability
         _depthTexture = (uint)GL.GenTexture();
         GL.BindTexture(TextureTarget.Texture2D, _depthTexture);
-        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.DepthComponent32f, resolution, resolution, 0, PixelFormat.DepthComponent, PixelType.Float, IntPtr.Zero);
-        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
-        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rg32f, resolution, resolution, 0, PixelFormat.Rg, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToBorder);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToBorder);
-        float[] borderColor = { 1.0f, 1.0f, 1.0f, 1.0f };
+        float[] borderColor = { 0.0f, 0.0f, 0.0f, 1.0f };
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBorderColor, borderColor);
 
-        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.DepthAttachment, TextureTarget.Texture2D, _depthTexture, 0);
-        GL.DrawBuffer(DrawBufferMode.None);
-        GL.ReadBuffer(ReadBufferMode.None);
+        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D, _depthTexture, 0);
+        GL.DrawBuffer(DrawBufferMode.ColorAttachment0);
+        GL.ReadBuffer(ReadBufferMode.ColorAttachment0);
 
         if (GL.CheckFramebufferStatus(FramebufferTarget.Framebuffer) != FramebufferErrorCode.FramebufferComplete)
         {
@@ -46,7 +49,8 @@ public class ShadowMap : Disposable
     {
         GL.BindFramebuffer(FramebufferTarget.Framebuffer, _framebuffer);
         GL.Viewport(0, 0, _resolution, _resolution);
-        GL.Clear(ClearBufferMask.DepthBufferBit);
+        GL.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        GL.Clear(ClearBufferMask.ColorBufferBit);
     }
 
     public void Unbind()

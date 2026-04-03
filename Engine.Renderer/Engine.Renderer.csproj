@@ -8,7 +8,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="OpenTK" Version="4.8.2" />
+    <Compile Remove="**\*.cs" />
+    <Compile Include="LegacyStubs.cs" />
   </ItemGroup>
 
   <ItemGroup>

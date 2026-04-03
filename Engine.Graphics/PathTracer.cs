@@ -12,19 +12,53 @@ public class PathTracer : PostProcessingEffect
 {
     private const int LOCAL_SIZE_X = 8;
     private const int LOCAL_SIZE_Y = 8;
+    private const int MAX_LIGHTS = 32;
 
-    private Shader? _computeShader;
+    private Shader? _traceShader;
+    private Shader? _temporalShader;
+    private Shader? _atrousShader;
+    private Shader? _compositeShader;
     private uint _resultTexture;
+
+    private uint _diffuseAccumTexture;
+    private uint _diffuseAccumTextureB;
+    private uint _diffuseMomentsTexture;
+    private uint _diffuseMomentsTextureB;
+    private uint _diffuseCurrentTexture;
+
+    private uint _specularAccumTexture;
+    private uint _specularAccumTextureB;
+    private uint _specularMomentsTexture;
+    private uint _specularMomentsTextureB;
+    private uint _specularCurrentTexture;
+
+    private uint _albedoTexture;
+    private uint _normalRoughnessTexture;
+    private uint _hitDistanceTexture;
+
     private int _width;
     private int _height;
     private PathTracingSettings _settings;
     private Camera? _camera;
     private int _frameCount;
     private uint _basicDataUBO;
-    private DirectionalLight? _directionalLight;
+    private int _lightType;
+    private Vector3 _lightDirection;
+    private Vector3 _lightPosition;
+    private Vector3 _lightColor;
+    private float _lightRange;
+    private float _spotCosAngle;
+    private Light[] _lights = Array.Empty<Light>();
+    private float[] _lightCdf = Array.Empty<float>();
+    private float[] _lightWeights = Array.Empty<float>();
     private uint _depthTexture;
     private uint _colorTexture;
+    private uint _normalTexture;
+    private uint _velocityTexture;
     private uint _prevDepthTexture;
+
+    private uint _depthCopyReadFbo;
+    private uint _depthCopyDrawFbo;
 
     private uint _triangleSSBO;
     private uint _bvhSSBO;
@@ -36,7 +70,17 @@ public class PathTracer : PostProcessingEffect
     private int _cameraHash;
     private bool _needsFullReset;
     private Vector3 _lastCameraPosition;
+    private Quaternion _lastCameraRotation;
+    private float _lastCameraFov;
+    private float _lastCameraAspect;
+    private float _lastCameraNear;
+    private float _lastCameraFar;
+    private bool _hasLastCameraState;
+    private int _cameraStillFrames;
     private bool _cameraMovedSignificantly;
+    private bool _historyPing;
+    private Matrix4 _prevViewProjectionMatrix;
+    private bool _hasPrevViewProjection;
 
     public uint Texture => _resultTexture;
 
@@ -48,31 +92,41 @@ public class PathTracer : PostProcessingEffect
         _needsFullReset = true;
         _cameraMovedSignificantly = false;
         _lastCameraPosition = Vector3.Zero;
+        _lastCameraRotation = Quaternion.Identity;
+        _lastCameraFov = 0.0f;
+        _lastCameraAspect = 0.0f;
+        _lastCameraNear = 0.0f;
+        _lastCameraFar = 0.0f;
+        _hasLastCameraState = false;
+        _cameraStillFrames = 0;
+        _historyPing = false;
+        _prevViewProjectionMatrix = Matrix4.Identity;
+        _hasPrevViewProjection = false;
+        _lightType = (int)LightType.Directional;
+        _lightDirection = new Vector3(0.0f, -1.0f, 0.0f);
+        _lightPosition = Vector3.Zero;
+        _lightColor = Vector3.One;
+        _lightRange = 10.0f;
+        _spotCosAngle = 0.8660254f;
         CreateTextures();
         CreateUBOs();
         CreateSSBOs();
-        CreateShader();
+        CreateShaders();
     }
 
-    public void SetTextures(uint colorTexture, uint depthTexture, uint normalTexture = 0)
+    public void SetTextures(uint colorTexture, uint depthTexture, uint normalTexture = 0, uint velocityTexture = 0)
     {
         _colorTexture = colorTexture;
         _depthTexture = depthTexture;
+        _normalTexture = normalTexture;
+        _velocityTexture = velocityTexture;
     }
 
     public void UpdateScene(Scene scene)
     {
         _currentScene = scene;
         int newHash = ComputeSceneHash(scene);
-        int newCameraHash = 0;
-        if (_camera != null)
-        {
-            newCameraHash = _camera.ViewProjectionMatrix.GetHashCode();
-            newCameraHash ^= _camera.Position.GetHashCode();
-        }
-
         bool sceneChanged = (newHash != _sceneHash);
-        bool cameraChanged = (newCameraHash != _cameraHash);
 
         if (sceneChanged)
         {
@@ -81,60 +135,160 @@ public class PathTracer : PostProcessingEffect
             _needsFullReset = true;
         }
 
-        if (sceneChanged || cameraChanged)
+        if (sceneChanged)
         {
-            _cameraHash = newCameraHash;
             UpdateGeometry(scene);
-            if (cameraChanged)
-            {
-                _needsFullReset = true;
-            }
         }
     }
 
     public void UpdateCamera(Camera camera)
     {
-        bool cameraMoved = false;
-        if (_camera != null && camera != null)
-        {
-            float positionThreshold = 0.001f;
-            Vector3 posDiff = _camera.Position - camera.Position;
-            bool positionChanged = posDiff.LengthSquared > positionThreshold * positionThreshold;
+        if (camera == null)
+            return;
 
-            bool viewChanged = _camera.ViewMatrix != camera.ViewMatrix;
-            bool projectionChanged = _camera.ProjectionMatrix != camera.ProjectionMatrix;
-
-            cameraMoved = positionChanged || viewChanged || projectionChanged;
-        }
-
-        if (_camera != null && camera != null)
-        {
-            Vector3 posDiff = _camera.Position - camera.Position;
-            float moveDistance = posDiff.Length;
-
-            bool viewChanged = _camera.ViewMatrix != camera.ViewMatrix;
-            bool projectionChanged = _camera.ProjectionMatrix != camera.ProjectionMatrix;
-
-            _cameraMovedSignificantly = moveDistance > 0.02f || viewChanged || projectionChanged;
-
-            if (_cameraMovedSignificantly)
-            {
-                _lastCameraPosition = camera.Position;
-            }
-        }
-        else if (camera != null)
+        if (!_hasLastCameraState)
         {
             _lastCameraPosition = camera.Position;
+            _lastCameraRotation = camera.Rotation;
+            _lastCameraFov = camera.FOV;
+            _lastCameraAspect = camera.AspectRatio;
+            _lastCameraNear = camera.NearPlane;
+            _lastCameraFar = camera.FarPlane;
+            _hasLastCameraState = true;
             _cameraMovedSignificantly = false;
         }
+        else
+        {
+            float moveDistance = (camera.Position - _lastCameraPosition).Length;
+            float rotDot = System.MathF.Abs(Quaternion.Dot(camera.Rotation, _lastCameraRotation));
+            float rotDelta = 1.0f - System.MathF.Min(1.0f, rotDot);
+            float fovDelta = System.MathF.Abs(camera.FOV - _lastCameraFov);
+            float aspectDelta = System.MathF.Abs(camera.AspectRatio - _lastCameraAspect);
+            float nearDelta = System.MathF.Abs(camera.NearPlane - _lastCameraNear);
+            float farDelta = System.MathF.Abs(camera.FarPlane - _lastCameraFar);
+
+            _cameraMovedSignificantly =
+                moveDistance > 0.02f ||
+                rotDelta > 0.0005f ||
+                fovDelta > 0.0005f ||
+                aspectDelta > 0.0005f ||
+                nearDelta > 0.0005f ||
+                farDelta > 0.01f;
+
+            _lastCameraPosition = camera.Position;
+            _lastCameraRotation = camera.Rotation;
+            _lastCameraFov = camera.FOV;
+            _lastCameraAspect = camera.AspectRatio;
+            _lastCameraNear = camera.NearPlane;
+            _lastCameraFar = camera.FarPlane;
+        }
+
+        if (_cameraMovedSignificantly)
+            _cameraStillFrames = 0;
+        else
+            _cameraStillFrames = System.Math.Min(_cameraStillFrames + 1, 1000);
 
         _camera = camera;
         UpdateBasicDataUBO();
     }
 
-    public void SetDirectionalLight(DirectionalLight? light)
+    public void SetLights(Light[]? lights)
     {
-        _directionalLight = light;
+        _lights = lights ?? Array.Empty<Light>();
+
+        Light? primary = null;
+        for (int i = 0; i < _lights.Length; i++)
+        {
+            var l = _lights[i];
+            if (l != null && l.Enabled && l.GameObject?.Active == true && l.Type == LightType.Directional)
+            {
+                primary = l;
+                break;
+            }
+        }
+
+        primary ??= _lights.Length > 0 ? _lights[0] : null;
+        SetLight(primary);
+    }
+
+    private static float Luminance(Vector3 rgb)
+    {
+        return rgb.X * 0.2126f + rgb.Y * 0.7152f + rgb.Z * 0.0722f;
+    }
+
+    private static int QuantizeToInt(float v, float step)
+    {
+        if (step <= 0.0f)
+            step = 0.001f;
+        return (int)System.MathF.Round(v / step);
+    }
+
+    private static int HashQuantizedVector3(Vector3 v, float step)
+    {
+        return System.HashCode.Combine(
+            QuantizeToInt(v.X, step),
+            QuantizeToInt(v.Y, step),
+            QuantizeToInt(v.Z, step));
+    }
+
+    private static int HashQuantizedQuaternion(Quaternion q, float step)
+    {
+        q = q.Normalized();
+        if (q.W < 0.0f || (q.W == 0.0f && (q.X < 0.0f || (q.X == 0.0f && (q.Y < 0.0f || (q.Y == 0.0f && q.Z < 0.0f))))))
+            q = new Quaternion(-q.X, -q.Y, -q.Z, -q.W);
+        return System.HashCode.Combine(
+            QuantizeToInt(q.X, step),
+            QuantizeToInt(q.Y, step),
+            QuantizeToInt(q.Z, step),
+            QuantizeToInt(q.W, step));
+    }
+
+    private static float ComputeLightWeight(Light l)
+    {
+        float lum = System.Math.Max(0.0f, Luminance(l.LightColor));
+        if (lum < 0.0001f)
+            return 0.0f;
+
+        if (l.Type == LightType.Directional)
+        {
+            return lum;
+        }
+
+        float range = System.Math.Max(0.001f, l.Range);
+        float range2 = range * range;
+        float typeScale = l.Type == LightType.Spot ? 0.8f : 1.0f;
+        return lum * range2 * typeScale;
+    }
+
+    private void EnsureLightCdfCapacity(int count)
+    {
+        if (_lightCdf.Length < count)
+            _lightCdf = new float[count];
+        if (_lightWeights.Length < count)
+            _lightWeights = new float[count];
+    }
+
+    public void SetLight(Light? light)
+    {
+        if (light == null)
+        {
+            _lightType = (int)LightType.Directional;
+            _lightDirection = new Vector3(0.0f, -1.0f, 0.0f);
+            _lightPosition = Vector3.Zero;
+            _lightColor = Vector3.One;
+            _lightRange = 10.0f;
+            _spotCosAngle = 0.8660254f;
+        }
+        else
+        {
+            _lightType = (int)light.Type;
+            _lightDirection = light.WorldDirection;
+            _lightPosition = light.WorldPosition;
+            _lightColor = light.LightColor;
+            _lightRange = light.Range;
+            _spotCosAngle = light.SpotCosAngle;
+        }
+
         UpdateBasicDataUBO();
     }
 
@@ -148,9 +302,33 @@ public class PathTracer : PostProcessingEffect
             {
                 hash ^= renderer.Mesh.VertexCount.GetHashCode();
                 hash ^= renderer.Mesh.IndexCount.GetHashCode();
-                hash ^= renderer.Transform.Position.GetHashCode();
-                hash ^= renderer.Transform.Scale.GetHashCode();
+                hash ^= HashQuantizedVector3(renderer.Transform.Position, 0.001f);
+                hash ^= HashQuantizedVector3(renderer.Transform.Scale, 0.001f);
+                hash ^= HashQuantizedQuaternion(renderer.Transform.Rotation, 0.001f);
+                hash ^= (renderer.MaterialHash ?? string.Empty).Trim().GetHashCode(StringComparison.OrdinalIgnoreCase);
+                if (renderer.Material != null)
+                {
+                    hash ^= renderer.Material.Color.GetHashCode();
+                    hash ^= renderer.Material.Metallic.GetHashCode();
+                    hash ^= renderer.Material.Specular.GetHashCode();
+                    hash ^= renderer.Material.Roughness.GetHashCode();
+                    hash ^= renderer.Material.Emission.GetHashCode();
+                }
             }
+        }
+
+        var lights = scene.FindObjectsOfType<Light>();
+        foreach (var l in lights)
+        {
+            if (l == null || !l.Enabled || l.GameObject?.Active != true)
+                continue;
+            hash ^= ((int)l.Type).GetHashCode();
+            hash ^= HashQuantizedVector3(l.WorldPosition, 0.001f);
+            hash ^= HashQuantizedVector3(l.WorldDirection, 0.001f);
+            hash ^= l.LightColor.GetHashCode();
+            hash ^= l.Range.GetHashCode();
+            hash ^= l.SpotCosAngle.GetHashCode();
+            hash ^= l.CastShadows.GetHashCode();
         }
         return hash;
     }
@@ -236,27 +414,6 @@ public class PathTracer : PostProcessingEffect
         var renderers = scene.FindObjectsOfType<MeshRenderer>();
         var triangles = new List<Triangle>();
 
-        FrustumPlane[]? frustumPlanes = null;
-        float frustumMargin = 0.0f;
-        if (_camera != null)
-        {
-            Matrix4 viewProj = _camera.ViewProjectionMatrix;
-            frustumPlanes = ExtractFrustumPlanes(viewProj);
-
-            if (_settings.EnableReflections)
-            {
-                float farDist = _camera.FarPlane;
-                float fov = _camera.FOV;
-                float tanHalfFov = MathF.Tan(fov * 0.5f);
-
-                float farHeight = tanHalfFov * farDist;
-                float farWidth = farHeight * _camera.AspectRatio;
-                float farDiagonal = MathF.Sqrt(farWidth * farWidth + farHeight * farHeight);
-
-                frustumMargin = farDiagonal * 0.5f;
-            }
-        }
-
         foreach (var renderer in renderers)
         {
             if (renderer.Mesh == null || renderer.Transform == null)
@@ -271,10 +428,27 @@ public class PathTracer : PostProcessingEffect
             int stride = mesh.GetVertexStride();
 
             Vector3 materialAlbedo = Vector3.One;
-            if (renderer.Material != null)
+            float materialMetallic = 0.0f;
+            float materialRoughness = 0.5f;
+            float materialSpecular = 0.5f;
+            Vector3 materialEmission = Vector3.Zero;
+            if (!string.IsNullOrWhiteSpace(renderer.MaterialHash) && MaterialRegistry.TryGetData(renderer.MaterialHash.Trim(), out var hashData))
+            {
+                materialAlbedo = new Vector3(hashData.DiffuseColor.X, hashData.DiffuseColor.Y, hashData.DiffuseColor.Z);
+                materialMetallic = hashData.Metallic;
+                materialRoughness = hashData.Roughness;
+                materialSpecular = hashData.Specular;
+                materialEmission = new Vector3(hashData.EmissionColor.X, hashData.EmissionColor.Y, hashData.EmissionColor.Z);
+            }
+            else if (renderer.Material != null)
             {
                 var color = renderer.Material.Color;
                 materialAlbedo = new Vector3(color.X, color.Y, color.Z);
+                materialMetallic = renderer.Material.Metallic;
+                materialRoughness = renderer.Material.Roughness;
+                materialSpecular = renderer.Material.Specular;
+                var e = renderer.Material.Emission;
+                materialEmission = new Vector3(e.X, e.Y, e.Z);
             }
 
             if (indexData != null && indexData.Length > 0)
@@ -283,13 +457,10 @@ public class PathTracer : PostProcessingEffect
                 {
                     if (i + 2 >= indexData.Length) break;
 
-                    var tri = ExtractTriangle(vertexData, indexData, i, stride, modelMatrix, materialAlbedo);
+                    var tri = ExtractTriangle(vertexData, indexData, i, stride, modelMatrix, materialAlbedo, materialMetallic, materialRoughness, materialSpecular, materialEmission);
                     if (tri.HasValue)
                     {
-                        if (frustumPlanes == null || IsTriangleInFrustum(tri.Value, frustumPlanes, frustumMargin))
-                        {
-                            triangles.Add(tri.Value);
-                        }
+                        triangles.Add(tri.Value);
                     }
                 }
             }
@@ -299,13 +470,10 @@ public class PathTracer : PostProcessingEffect
                 for (int i = 0; i < vertexCount; i += 3)
                 {
                     if (i + 2 >= vertexCount) break;
-                    var tri = ExtractTriangle(vertexData, null, i, stride, modelMatrix, materialAlbedo);
+                    var tri = ExtractTriangle(vertexData, null, i, stride, modelMatrix, materialAlbedo, materialMetallic, materialRoughness, materialSpecular, materialEmission);
                     if (tri.HasValue)
                     {
-                        if (frustumPlanes == null || IsTriangleInFrustum(tri.Value, frustumPlanes, frustumMargin))
-                        {
-                            triangles.Add(tri.Value);
-                        }
+                        triangles.Add(tri.Value);
                     }
                 }
             }
@@ -324,7 +492,7 @@ public class PathTracer : PostProcessingEffect
         UploadGeometry(triangles, bvh);
     }
 
-    private Triangle? ExtractTriangle(float[] vertexData, uint[]? indices, int startIndex, int stride, Matrix4 transform, Vector3 materialAlbedo)
+    private Triangle? ExtractTriangle(float[] vertexData, uint[]? indices, int startIndex, int stride, Matrix4 transform, Vector3 materialAlbedo, float materialMetallic, float materialRoughness, float materialSpecular, Vector3 materialEmission)
     {
         Vector3[] positions = new Vector3[3];
         Vector3[] normals = new Vector3[3];
@@ -370,7 +538,11 @@ public class PathTracer : PostProcessingEffect
             N0 = normals[0],
             N1 = normals[1],
             N2 = normals[2],
-            Albedo = materialAlbedo
+            Albedo = materialAlbedo,
+            Metallic = materialMetallic,
+            Roughness = materialRoughness,
+            Specular = materialSpecular,
+            Emission = materialEmission
         };
     }
 
@@ -471,7 +643,7 @@ public class PathTracer : PostProcessingEffect
     {
         unsafe
         {
-            int triangleSize = sizeof(float) * 21;
+            int triangleSize = sizeof(float) * 27;
 
             GL.BindBuffer(BufferTarget.ShaderStorageBuffer, _triangleSSBO);
             GL.BufferData(BufferTarget.ShaderStorageBuffer, triangles.Count * triangleSize, IntPtr.Zero, BufferUsageHint.StaticDraw);
@@ -480,7 +652,7 @@ public class PathTracer : PostProcessingEffect
             for (int i = 0; i < triangles.Count; i++)
             {
                 var tri = triangles[i];
-                int offset = i * 21;
+                int offset = i * 27;
                 triangleData[offset + 0] = tri.V0.X; triangleData[offset + 1] = tri.V0.Y; triangleData[offset + 2] = tri.V0.Z;
                 triangleData[offset + 3] = tri.V1.X; triangleData[offset + 4] = tri.V1.Y; triangleData[offset + 5] = tri.V1.Z;
                 triangleData[offset + 6] = tri.V2.X; triangleData[offset + 7] = tri.V2.Y; triangleData[offset + 8] = tri.V2.Z;
@@ -488,6 +660,12 @@ public class PathTracer : PostProcessingEffect
                 triangleData[offset + 12] = tri.N1.X; triangleData[offset + 13] = tri.N1.Y; triangleData[offset + 14] = tri.N1.Z;
                 triangleData[offset + 15] = tri.N2.X; triangleData[offset + 16] = tri.N2.Y; triangleData[offset + 17] = tri.N2.Z;
                 triangleData[offset + 18] = tri.Albedo.X; triangleData[offset + 19] = tri.Albedo.Y; triangleData[offset + 20] = tri.Albedo.Z;
+                triangleData[offset + 21] = tri.Metallic;
+                triangleData[offset + 22] = tri.Roughness;
+                triangleData[offset + 23] = tri.Specular;
+                triangleData[offset + 24] = tri.Emission.X;
+                triangleData[offset + 25] = tri.Emission.Y;
+                triangleData[offset + 26] = tri.Emission.Z;
             }
             GL.UnmapBuffer(BufferTarget.ShaderStorageBuffer);
 
@@ -527,6 +705,123 @@ public class PathTracer : PostProcessingEffect
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
         GL.BindTexture(TextureTarget.Texture2D, 0);
 
+        _diffuseAccumTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _diffuseAccumTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _diffuseAccumTextureB = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _diffuseAccumTextureB);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _diffuseMomentsTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _diffuseMomentsTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _diffuseMomentsTextureB = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _diffuseMomentsTextureB);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _diffuseCurrentTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _diffuseCurrentTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _specularAccumTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _specularAccumTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _specularAccumTextureB = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _specularAccumTextureB);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _specularMomentsTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _specularMomentsTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _specularMomentsTextureB = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _specularMomentsTextureB);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _specularCurrentTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _specularCurrentTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _albedoTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _albedoTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _normalRoughnessTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _normalRoughnessTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _hitDistanceTexture = (uint)GL.GenTexture();
+        GL.BindTexture(TextureTarget.Texture2D, _hitDistanceTexture);
+        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+        GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+        GL.BindTexture(TextureTarget.Texture2D, 0);
+
         _prevDepthTexture = (uint)GL.GenTexture();
         GL.BindTexture(TextureTarget.Texture2D, _prevDepthTexture);
         GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.DepthComponent32f, _width, _height, 0, PixelFormat.DepthComponent, PixelType.Float, IntPtr.Zero);
@@ -535,6 +830,9 @@ public class PathTracer : PostProcessingEffect
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
         GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
         GL.BindTexture(TextureTarget.Texture2D, 0);
+
+        _depthCopyReadFbo = (uint)GL.GenFramebuffer();
+        _depthCopyDrawFbo = (uint)GL.GenFramebuffer();
     }
 
     private void CreateUBOs()
@@ -590,9 +888,8 @@ public class PathTracer : PostProcessingEffect
 
             GL.BufferSubData(BufferTarget.UniformBuffer, (IntPtr)(sizeof(float) * 32), sizeof(float) * 4, (IntPtr)data);
 
-            if (_directionalLight != null)
             {
-                Vector3 dir = _directionalLight.Direction;
+                Vector3 dir = _lightDirection;
                 float len = (float)System.Math.Sqrt(dir.X * dir.X + dir.Y * dir.Y + dir.Z * dir.Z);
                 if (len > 0.0001f)
                 {
@@ -605,7 +902,7 @@ public class PathTracer : PostProcessingEffect
 
                 GL.BufferSubData(BufferTarget.UniformBuffer, (IntPtr)(sizeof(float) * 36), sizeof(float) * 4, (IntPtr)data);
 
-                Vector3 lightColor = _directionalLight.Color * _directionalLight.Intensity;
+                Vector3 lightColor = _lightColor;
                 if (lightColor.X < 0.0001f && lightColor.Y < 0.0001f && lightColor.Z < 0.0001f)
                 {
                     lightColor = Vector3.One * 1.0f;
@@ -614,19 +911,7 @@ public class PathTracer : PostProcessingEffect
                 data[1] = lightColor.Y;
                 data[2] = lightColor.Z;
                 data[3] = 0.0f;
-            }
-            else
-            {
-                data[0] = 0.0f;
-                data[1] = 0.0f;
-                data[2] = 0.0f;
-                data[3] = 0.0f;
-                GL.BufferSubData(BufferTarget.UniformBuffer, (IntPtr)(sizeof(float) * 36), sizeof(float) * 4, (IntPtr)data);
 
-                data[0] = 1.0f;
-                data[1] = 1.0f;
-                data[2] = 1.0f;
-                data[3] = 0.0f;
                 GL.BufferSubData(BufferTarget.UniformBuffer, (IntPtr)(sizeof(float) * 40), sizeof(float) * 4, (IntPtr)data);
             }
         }
@@ -634,21 +919,28 @@ public class PathTracer : PostProcessingEffect
         GL.BindBuffer(BufferTarget.UniformBuffer, 0);
     }
 
-    private void CreateShader()
+    private void CreateShaders()
     {
         string computeShaderSource = @"
 #version 450 core
+#define MAX_LIGHTS 32
 #define EPSILON 0.0001
 #define PI 3.14159265359
-#define TWO_OVER_PI 2.0 / PI
 #define INF 1e30
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(binding = 0, rgba32f) restrict uniform image2D ImgResult;
+layout(binding = 0, rgba32f) restrict uniform image2D ImgOutput;
+layout(binding = 1, rgba32f) restrict uniform image2D ImgCurrent;
+layout(binding = 2, rgba32f) restrict readonly uniform image2D ImgHistoryIn;
+layout(binding = 3, rgba32f) restrict uniform image2D ImgHistoryOut;
+layout(binding = 4, rgba32f) restrict readonly uniform image2D ImgMomentsIn;
+layout(binding = 5, rgba32f) restrict uniform image2D ImgMomentsOut;
 uniform sampler2D DepthTexture;
 uniform sampler2D ColorTexture;
 uniform sampler2D PrevDepthTexture;
+uniform sampler2D NormalTexture;
+uniform sampler2D VelocityTexture;
 
 layout(std140, binding = 0) uniform BasicDataUBO
 {
@@ -658,6 +950,11 @@ layout(std140, binding = 0) uniform BasicDataUBO
     vec3 LightDirection;
     vec3 LightColor;
 } basicDataUBO;
+
+uniform int lightType;
+uniform vec3 lightPosition;
+uniform float lightRange;
+uniform float spotCosAngle;
 
 layout(std430, binding = 1) readonly buffer TriangleBuffer
 {
@@ -683,6 +980,27 @@ uniform int enableReflections;
 uniform int shouldUpdateReflections;
 uniform float reflectionDistanceThreshold;
 uniform int cameraMovedSignificantly;
+uniform int maxAccumulatedSamples;
+uniform int resetAccum;
+uniform int atrousStepSize;
+uniform int hasNormalTexture;
+uniform int hasVelocityTexture;
+uniform int lightCount;
+uniform int lightTypes[MAX_LIGHTS];
+uniform vec3 lightDirections[MAX_LIGHTS];
+uniform vec3 lightPositions[MAX_LIGHTS];
+uniform vec3 lightColors[MAX_LIGHTS];
+uniform float lightRanges[MAX_LIGHTS];
+uniform float spotCosAngles[MAX_LIGHTS];
+uniform float lightCdf[MAX_LIGHTS];
+uniform float lightWeights[MAX_LIGHTS];
+uniform float lightWeightSum;
+uniform int directLightSamples;
+uniform float specularProbability;
+uniform float fireflyClampMaxLum;
+uniform int pass;
+uniform mat4 PrevViewProjection;
+uniform float Exposure;
 
 uint rndSeed;
 
@@ -699,6 +1017,10 @@ struct HitInfo
     vec3 position;
     vec3 normal;
     vec3 albedo;
+    float metallic;
+    float roughness;
+    float specular;
+    vec3 emission;
 };
 
 struct AABBIntersectResult
@@ -726,11 +1048,11 @@ AABBIntersectResult RayAABBIntersect(vec3 rayOrigin, vec3 rayInvDir, vec3 aabbMi
     vec3 tMaxVec = max(t1, t2);
     result.tMin = max(max(tMinVec.x, tMinVec.y), tMinVec.z);
     result.tMax = min(min(tMaxVec.x, tMaxVec.y), tMaxVec.z);
-    
+
     bool insideAABB = rayOrigin.x >= aabbMin.x && rayOrigin.x <= aabbMax.x &&
                        rayOrigin.y >= aabbMin.y && rayOrigin.y <= aabbMax.y &&
                        rayOrigin.z >= aabbMin.z && rayOrigin.z <= aabbMax.z;
-    
+
     result.hit = result.tMax >= result.tMin && (result.tMax > 0.0 || insideAABB);
     return result;
 }
@@ -795,6 +1117,13 @@ float GetRandomFloat01()
     return float(GetPCGHash(rndSeed)) / 4294967296.0;
 }
 
+float BlueNoise(ivec2 p, int frame)
+{
+    vec2 pp = vec2(p);
+    float f = dot(pp, vec2(0.06711056, 0.00583715)) + float(frame) * 0.0001;
+    return fract(52.9829189 * fract(f));
+}
+
 vec2 WorldToScreen(vec3 worldPos)
 {
     vec4 viewPos = basicDataUBO.InvView * vec4(worldPos, 1.0);
@@ -833,8 +1162,14 @@ vec3 CosineSampleHemisphere(vec3 normal)
     float y = r * sin(theta);
     float z = sqrt(max(0.0, 1.0 - u1));
     
-    vec3 tangent = abs(normal.z) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
-    vec3 bitangent = normalize(cross(normal, tangent));
+    vec3 tangent = (abs(normal.x) > 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 bitangent = cross(normal, tangent);
+    if (dot(bitangent, bitangent) < 1e-10)
+    {
+        tangent = vec3(0.0, 0.0, 1.0);
+        bitangent = cross(normal, tangent);
+    }
+    bitangent = normalize(bitangent);
     tangent = cross(bitangent, normal);
     
     return normalize(tangent * x + bitangent * y + normal * z);
@@ -848,17 +1183,23 @@ HitInfo TraceRay(Ray ray)
     hit.position = vec3(0.0);
     hit.normal = vec3(0.0, 1.0, 0.0);
     hit.albedo = vec3(1.0);
+    hit.metallic = 0.0;
+    hit.roughness = 0.5;
+    hit.specular = 0.5;
+    hit.emission = vec3(0.0);
     
     if (bvhNodeCount == 0 || triangleCount == 0)
         return hit;
     
-    if (bvhNodes.length() < 9 || triangles.length() < 21)
+    if (bvhNodes.length() < 9 || triangles.length() < 27)
         return hit;
     
+    vec3 rayDir = normalize(ray.direction);
+    const float DIR_EPS = 1e-6;
     vec3 rayInvDir = vec3(
-        abs(ray.direction.x) > 0.0001 ? 1.0 / ray.direction.x : (ray.direction.x >= 0.0 ? 1e30 : -1e30),
-        abs(ray.direction.y) > 0.0001 ? 1.0 / ray.direction.y : (ray.direction.y >= 0.0 ? 1e30 : -1e30),
-        abs(ray.direction.z) > 0.0001 ? 1.0 / ray.direction.z : (ray.direction.z >= 0.0 ? 1e30 : -1e30)
+        1.0 / (abs(rayDir.x) > DIR_EPS ? rayDir.x : (rayDir.x >= 0.0 ? DIR_EPS : -DIR_EPS)),
+        1.0 / (abs(rayDir.y) > DIR_EPS ? rayDir.y : (rayDir.y >= 0.0 ? DIR_EPS : -DIR_EPS)),
+        1.0 / (abs(rayDir.z) > DIR_EPS ? rayDir.z : (rayDir.z >= 0.0 ? DIR_EPS : -DIR_EPS))
     );
     
     int stack[64];
@@ -894,8 +1235,8 @@ HitInfo TraceRay(Ray ray)
         
         if (isLeaf && triIndex >= 0 && triIndex < triangleCount)
         {
-            int triOffset = triIndex * 21;
-            if (triOffset + 20 >= triangles.length())
+            int triOffset = triIndex * 27;
+            if (triOffset + 26 >= triangles.length())
                 continue;
                 
             vec3 v0 = vec3(triangles[triOffset + 0], triangles[triOffset + 1], triangles[triOffset + 2]);
@@ -920,6 +1261,10 @@ HitInfo TraceRay(Ray ray)
                     hit.normal = normalize(baryNormal);
                     
                     hit.albedo = vec3(triangles[triOffset + 18], triangles[triOffset + 19], triangles[triOffset + 20]);
+                    hit.metallic = clamp(triangles[triOffset + 21], 0.0, 1.0);
+                    hit.roughness = clamp(triangles[triOffset + 22], 0.02, 1.0);
+                    hit.specular = clamp(triangles[triOffset + 23], 0.0, 1.0);
+                    hit.emission = vec3(triangles[triOffset + 24], triangles[triOffset + 25], triangles[triOffset + 26]);
                 }
             }
         }
@@ -948,11 +1293,12 @@ bool TraceShadowRay(vec3 origin, vec3 direction, float maxDist)
     Ray ray;
     ray.origin = origin;
     ray.direction = normalize(direction);
-    
+    vec3 rayDir = ray.direction;
+    const float DIR_EPS = 1e-6;
     vec3 rayInvDir = vec3(
-        abs(ray.direction.x) > 0.0001 ? 1.0 / ray.direction.x : (ray.direction.x >= 0.0 ? 1e30 : -1e30),
-        abs(ray.direction.y) > 0.0001 ? 1.0 / ray.direction.y : (ray.direction.y >= 0.0 ? 1e30 : -1e30),
-        abs(ray.direction.z) > 0.0001 ? 1.0 / ray.direction.z : (ray.direction.z >= 0.0 ? 1e30 : -1e30)
+        1.0 / (abs(rayDir.x) > DIR_EPS ? rayDir.x : (rayDir.x >= 0.0 ? DIR_EPS : -DIR_EPS)),
+        1.0 / (abs(rayDir.y) > DIR_EPS ? rayDir.y : (rayDir.y >= 0.0 ? DIR_EPS : -DIR_EPS)),
+        1.0 / (abs(rayDir.z) > DIR_EPS ? rayDir.z : (rayDir.z >= 0.0 ? DIR_EPS : -DIR_EPS))
     );
     
     int maxStackDepth = 16;
@@ -994,8 +1340,8 @@ bool TraceShadowRay(vec3 origin, vec3 direction, float maxDist)
         
         if (isLeaf && triIndex >= 0 && triIndex < triangleCount)
         {
-            int triOffset = triIndex * 21;
-            if (triOffset + 20 < triangles.length())
+            int triOffset = triIndex * 27;
+            if (triOffset + 8 < triangles.length())
             {
                 vec3 v0 = vec3(triangles[triOffset + 0], triangles[triOffset + 1], triangles[triOffset + 2]);
                 vec3 v1 = vec3(triangles[triOffset + 3], triangles[triOffset + 4], triangles[triOffset + 5]);
@@ -1023,208 +1369,371 @@ bool TraceShadowRay(vec3 origin, vec3 direction, float maxDist)
 vec3 GetSkyColor(vec3 direction)
 {
     float horizonFactor = max(direction.y, 0.0);
-    vec3 skyColor = mix(vec3(0.1, 0.1, 0.15), vec3(0.5, 0.7, 1.0) * 1.2, horizonFactor);
-    return skyColor * 0.6;
+    vec3 skyColor = mix(vec3(0.02, 0.02, 0.03), vec3(0.35, 0.5, 0.8), horizonFactor);
+    return skyColor;
 }
 
-vec3 SampleDirectLight(vec3 position, vec3 normal, vec3 lightDir, vec3 lightColor)
+vec3 SampleDirectLightU(vec3 position, vec3 normal, float u);
+
+vec3 SampleDirectLight(vec3 position, vec3 normal)
 {
-    if (length(lightColor) < 0.001)
+    int count = clamp(lightCount, 0, MAX_LIGHTS);
+    if (count <= 0)
         return vec3(0.0);
-    
-    vec3 nld = normalize(-lightDir);
-    float NdotL = max(dot(normal, nld), 0.0);
+
+    float u = GetRandomFloat01() * max(lightWeightSum, 1e-6);
+    return SampleDirectLightU(position, normal, u);
+}
+
+vec3 SampleDirectLightIndex(vec3 position, vec3 normal, int idx)
+{
+    int count = clamp(lightCount, 0, MAX_LIGHTS);
+    if (count <= 0)
+        return vec3(0.0);
+    if (idx < 0 || idx >= count)
+        return vec3(0.0);
+
+    vec3 radiance = lightColors[idx];
+    if (dot(radiance, radiance) < 1e-12)
+        return vec3(0.0);
+
+    int lt = lightTypes[idx];
+    vec3 Ldir;
+    float maxDist;
+
+    if (lt == 0)
+    {
+        Ldir = normalize(-lightDirections[idx]);
+        maxDist = 10000.0;
+    }
+    else
+    {
+        vec3 toLight = lightPositions[idx] - position;
+        float dist = length(toLight);
+        if (dist < 0.0001)
+            return vec3(0.0);
+
+        float range = max(lightRanges[idx], 0.001);
+        if (dist > range)
+            return vec3(0.0);
+
+        Ldir = toLight / dist;
+        maxDist = dist;
+
+        float dist2 = dist * dist;
+        float invDist2 = 1.0 / max(dist2, 1.0);
+        float x = dist / range;
+        float falloff = clamp(1.0 - x * x, 0.0, 1.0);
+        falloff *= falloff;
+        float attenuation = falloff * invDist2;
+        radiance *= attenuation;
+
+        if (lt == 2)
+        {
+            float cosTheta = dot(normalize(lightDirections[idx]), normalize(position - lightPositions[idx]));
+            float spot = smoothstep(spotCosAngles[idx], min(1.0, spotCosAngles[idx] + 0.05), cosTheta);
+            radiance *= spot;
+        }
+    }
+
+    float NdotL = max(dot(normal, Ldir), 0.0);
     if (NdotL <= 0.0)
         return vec3(0.0);
-    
+
+    if (enableShadows == 0)
+        return radiance * NdotL;
+
     float distToOrigin = length(position - basicDataUBO.ViewPos);
     float adaptiveBias = max(0.001, distToOrigin * 0.0001);
     vec3 shadowRayOrigin = position + normal * adaptiveBias;
-    float lightDistance = 10000.0;
-    
-    bool visible = TraceShadowRay(shadowRayOrigin, nld, lightDistance);
+
+    bool visible = TraceShadowRay(shadowRayOrigin, Ldir, maxDist);
     if (!visible)
         return vec3(0.0);
-    
-    return lightColor * NdotL / TWO_OVER_PI;
+
+    return radiance * NdotL;
 }
 
-vec3 Radiance(Ray ray, vec3 lightDir, out float directLightAmount)
+vec3 SampleDirectLightU(vec3 position, vec3 normal, float u)
 {
-    vec3 outColor = vec3(0.0);
-    vec3 color = vec3(1.0);
-    directLightAmount = 0.0;
-    
-    vec3 inrd;
-    HitInfo hit;
-    
-    for (int i = 0; i < rayDepth; i++)
+    int count = clamp(lightCount, 0, MAX_LIGHTS);
+    if (count <= 0)
+        return vec3(0.0);
+    int idx = 0;
+    for (int i = 0; i < count; i++)
     {
-        if (i == 0)
+        if (u <= lightCdf[i])
         {
-            hit = TraceRay(ray);
-            inrd = ray.direction;
+            idx = i;
+            break;
         }
-        else
+    }
+
+    float w = max(lightWeights[idx], 0.0);
+    if (w <= 0.0)
+        return vec3(0.0);
+    float pdf = w / max(lightWeightSum, 1e-6);
+
+    vec3 radiance = lightColors[idx];
+    if (dot(radiance, radiance) < 1e-12)
+        return vec3(0.0);
+
+    int lt = lightTypes[idx];
+    vec3 Ldir;
+    float maxDist;
+
+    if (lt == 0)
+    {
+        Ldir = normalize(-lightDirections[idx]);
+        maxDist = 10000.0;
+    }
+    else
+    {
+        vec3 toLight = lightPositions[idx] - position;
+        float dist = length(toLight);
+        if (dist < 0.0001)
+            return vec3(0.0);
+
+        float range = max(lightRanges[idx], 0.001);
+        if (dist > range)
+            return vec3(0.0);
+
+        Ldir = toLight / dist;
+        maxDist = dist;
+
+        float dist2 = dist * dist;
+        float invDist2 = 1.0 / max(dist2, 1.0);
+        float x = dist / range;
+        float falloff = clamp(1.0 - x * x, 0.0, 1.0);
+        falloff *= falloff;
+        float attenuation = falloff * invDist2;
+        radiance *= attenuation;
+
+        if (lt == 2)
         {
-            inrd = ray.direction;
-            hit = TraceRay(ray);
+            float cosTheta = dot(normalize(lightDirections[idx]), normalize(position - lightPositions[idx]));
+            float spot = smoothstep(spotCosAngles[idx], min(1.0, spotCosAngles[idx] + 0.05), cosTheta);
+            radiance *= spot;
         }
-        
-        vec3 normal = hit.normal;
-        float epsilon = 0.1;
-        vec3 position = hit.position + normal * epsilon;
-        
+    }
+
+    float NdotL = max(dot(normal, Ldir), 0.0);
+    if (NdotL <= 0.0)
+        return vec3(0.0);
+
+    radiance *= 1.0 / max(pdf, 1e-6);
+
+    if (enableShadows == 0)
+        return radiance * NdotL;
+
+    float distToOrigin = length(position - basicDataUBO.ViewPos);
+    float adaptiveBias = max(0.001, distToOrigin * 0.0001);
+    vec3 shadowRayOrigin = position + normal * adaptiveBias;
+
+    bool visible = TraceShadowRay(shadowRayOrigin, Ldir, maxDist);
+    if (!visible)
+        return vec3(0.0);
+
+    return radiance * NdotL;
+}
+
+float MaxComponent(vec3 v)
+{
+    return max(max(v.x, v.y), v.z);
+}
+
+float Luminance(vec3 v)
+{
+    return dot(v, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 ClampFireflies(vec3 radiance, float referenceLum)
+{
+    radiance = max(radiance, vec3(0.0));
+    float lum = Luminance(radiance);
+    float maxLum = max(20.0, referenceLum * 10.0 + 1.0);
+    if (lum > maxLum)
+        radiance *= maxLum / max(lum, 1e-6);
+    return radiance;
+}
+
+vec3 ClampMaxLuminance(vec3 radiance, float maxLum)
+{
+    radiance = max(radiance, vec3(0.0));
+    float lum = Luminance(radiance);
+    if (lum > maxLum)
+        radiance *= maxLum / max(lum, 1e-6);
+    return radiance;
+}
+
+vec3 ReconstructNormalFromDepth(vec2 uv)
+{
+    vec2 texel = 1.0 / max(screenSize, vec2(1.0));
+    float dC = texture(DepthTexture, uv).r;
+    float dR = texture(DepthTexture, uv + vec2(texel.x, 0.0)).r;
+    float dU = texture(DepthTexture, uv + vec2(0.0, texel.y)).r;
+    if (dC >= 1.0 - EPSILON)
+        return vec3(0.0, 1.0, 0.0);
+    vec3 pC = ReconstructPosition(uv, dC);
+    vec3 pR = ReconstructPosition(uv + vec2(texel.x, 0.0), dR);
+    vec3 pU = ReconstructPosition(uv + vec2(0.0, texel.y), dU);
+    vec3 n = cross(pR - pC, pU - pC);
+    float len2 = dot(n, n);
+    if (len2 < 1e-8)
+        return vec3(0.0, 1.0, 0.0);
+    return normalize(n);
+}
+
+vec3 GetNormal(vec2 uv)
+{
+    if (hasNormalTexture != 0)
+    {
+        vec3 n = texture(NormalTexture, uv).xyz * 2.0 - 1.0;
+        if (dot(n, n) > 0.0001)
+            return normalize(n);
+    }
+    return ReconstructNormalFromDepth(uv);
+}
+
+bool ReprojectToPrev(vec3 worldPos, out vec2 prevUv, out float prevDepthProj)
+{
+    vec4 clip = PrevViewProjection * vec4(worldPos, 1.0);
+    if (clip.w <= 1e-6)
+    {
+        prevUv = vec2(-1.0);
+        prevDepthProj = 1.0;
+        return false;
+    }
+    vec3 ndc = clip.xyz / clip.w;
+    prevUv = ndc.xy * 0.5 + 0.5;
+    prevDepthProj = ndc.z * 0.5 + 0.5;
+    return prevUv.x > 0.0 && prevUv.x < 1.0 && prevUv.y > 0.0 && prevUv.y < 1.0;
+}
+
+vec3 AtrousFilter(ivec2 imgCoord, int stepSize, vec3 centerNormal, float centerDepth, vec3 centerPos, float sigma)
+{
+    ivec2 imgSize = imageSize(ImgCurrent);
+    vec3 center = imageLoad(ImgCurrent, imgCoord).rgb;
+    float centerLum = Luminance(center);
+    float sigmaScaled = max(sigma * 2.5, 0.12);
+    float shadowBoost = mix(2.0, 1.0, smoothstep(0.0, 0.35, centerLum));
+    sigmaScaled *= shadowBoost;
+
+    float kernel[3];
+    kernel[0] = 1.0;
+    kernel[1] = 2.0;
+    kernel[2] = 1.0;
+
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int j = -1; j <= 1; j++)
+    {
+        for (int i = -1; i <= 1; i++)
+        {
+            ivec2 sc = imgCoord + ivec2(i * stepSize, j * stepSize);
+            if (sc.x < 0 || sc.x >= imgSize.x || sc.y < 0 || sc.y >= imgSize.y)
+                continue;
+
+            vec2 suv = (vec2(sc) + vec2(0.5)) / vec2(imgSize);
+            float sd = texture(DepthTexture, suv).r;
+            if (sd >= 1.0 - EPSILON)
+                continue;
+
+            vec3 sp = ReconstructPosition(suv, sd);
+            vec3 sn = GetNormal(suv);
+
+            vec3 c = imageLoad(ImgCurrent, sc).rgb;
+
+            float spatialW = (kernel[i + 1] * kernel[j + 1]) / 16.0;
+            float depthW = exp(-abs(sd - centerDepth) * 180.0);
+            float posW = exp(-length(sp - centerPos) * 2.5);
+            float normalW = exp(-(1.0 - max(dot(centerNormal, sn), 0.0)) * 60.0);
+            float lumW = exp(-abs(Luminance(c) - centerLum) / sigmaScaled);
+
+            float w = spatialW * depthW * posW * normalW * lumW;
+            sum += c * w;
+            wsum += w;
+        }
+    }
+    if (wsum > 1e-6)
+        return sum / wsum;
+    return center;
+}
+
+vec3 TracePath(Ray ray)
+{
+    vec3 L = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+
+    for (int bounce = 0; bounce < rayDepth; bounce++)
+    {
+        HitInfo hit = TraceRay(ray);
         if (!hit.hit)
         {
-            outColor += color * GetSkyColor(inrd);
+            L += throughput * GetSkyColor(ray.direction);
             break;
         }
-        
-        vec3 albedo = hit.albedo;
-        vec3 albedoDemodulated = albedo / TWO_OVER_PI;
-        
-        vec3 lightContrib = vec3(0.0);
+
+        vec3 normal = normalize(hit.normal);
+        if (dot(normal, ray.direction) >= -1e-6)
+            normal = -normal;
+        float distToOrigin = length(hit.position - basicDataUBO.ViewPos);
+        float bias = max(0.001, distToOrigin * 0.00005);
+        vec3 position = hit.position + normal * bias;
+
+        vec3 albedo = clamp(hit.albedo, vec3(0.0), vec3(0.98));
+        float metallic = clamp(hit.metallic, 0.0, 1.0);
+        float kd = 1.0 - metallic;
+
         if (enableDirectLight != 0)
         {
-            if (enableShadows != 0)
+            int dlSpp = clamp(directLightSamples, 1, 8);
+            vec3 directSum = vec3(0.0);
+            for (int s = 0; s < dlSpp; s++)
             {
-                lightContrib = SampleDirectLight(position, normal, lightDir, basicDataUBO.LightColor) * color * albedoDemodulated;
+                float u = (float(s) + GetRandomFloat01()) / float(dlSpp);
+                u *= max(lightWeightSum, 1e-6);
+                directSum += SampleDirectLightU(position, normal, u);
             }
-            else
-            {
-                vec3 nld = normalize(-lightDir);
-                float NdotL = max(dot(normal, nld), 0.0);
-                if (NdotL > 0.0)
-                {
-                    lightContrib = basicDataUBO.LightColor * NdotL * color * albedoDemodulated / TWO_OVER_PI;
-                }
-            }
-            outColor += lightContrib;
-            
-            if (i == 0)
-            {
-                directLightAmount = length(lightContrib);
-            }
+            vec3 direct = directSum / float(dlSpp);
+            L += throughput * ((albedo * kd) / PI) * direct;
         }
-        
-        if (i < rayDepth - 1 && enableReflections != 0 && i == 0)
+
+        float pSpec = clamp(specularProbability, 0.0, 1.0) * metallic;
+        bool doSpecular = (enableReflections != 0) && (bounce < 2) && (GetRandomFloat01() < pSpec);
+
+        vec3 newDir;
+        if (doSpecular)
         {
-            float distToHit = length(hit.position - basicDataUBO.ViewPos);
-            
-            if (distToHit < 2.0)
-            {
-                break;
-            }
-            
-            float reflectionQuality = 1.0;
-            if (distToHit < reflectionDistanceThreshold)
-            {
-                float distFactor = (distToHit - 2.0) / (reflectionDistanceThreshold - 2.0);
-                distFactor = clamp(distFactor, 0.0, 1.0);
-                reflectionQuality = smoothstep(0.0, 0.6, distFactor);
-            }
-            
-            if (reflectionQuality < 0.25)
-            {
-                break;
-            }
-            
-            if (shouldUpdateReflections == 0 && distToHit < 5.0)
-            {
-                reflectionQuality *= 0.5;
-            }
-            
-            float maxThroughput = max(max(color.x, color.y), color.z);
-            float rrThreshold = 0.15;
-            float rrProbability = min(1.0, maxThroughput / rrThreshold);
-            
-            if (GetRandomFloat01() > rrProbability)
-            {
-                break;
-            }
-            
-            color /= rrProbability;
-            
-            vec3 indirectLight = vec3(0.0);
-            
-            int reflectionSamples = max(1, int(1.0 + reflectionQuality));
-            vec3 accumulatedIndirect = vec3(0.0);
-            
-            for (int r = 0; r < reflectionSamples; r++)
-            {
-                vec3 rd = CosineSampleHemisphere(normal);
-                float pdf = max(dot(normal, rd), 0.0) / PI;
-                
-                if (pdf > 1e-7)
-                {
-                    float NdotRd = max(abs(dot(normal, rd)), 1e-7);
-                    vec3 throughput = albedoDemodulated * NdotRd / pdf;
-                    
-                    if (enableDirectLight != 0)
-                    {
-                        vec3 nextPosition = position + rd * 0.1;
-                        HitInfo nextHit = TraceRay(Ray(nextPosition, normalize(rd)));
-                        
-                        if (nextHit.hit)
-                        {
-                            vec3 nextNormal = nextHit.normal;
-                            vec3 nextPos = nextHit.position + nextNormal * 0.1;
-                            
-                            vec3 lightContrib = vec3(0.0);
-                            if (enableShadows != 0)
-                            {
-                                lightContrib = SampleDirectLight(nextPos, nextNormal, lightDir, basicDataUBO.LightColor);
-                            }
-                            else
-                            {
-                                vec3 nld = normalize(-lightDir);
-                                float NdotL = max(dot(nextNormal, nld), 0.0);
-                                if (NdotL > 0.0)
-                                {
-                                    lightContrib = basicDataUBO.LightColor * NdotL / TWO_OVER_PI;
-                                }
-                            }
-                            
-                            accumulatedIndirect += lightContrib * nextHit.albedo / TWO_OVER_PI;
-                        }
-                        else
-                        {
-                            accumulatedIndirect += GetSkyColor(rd);
-                        }
-                    }
-                }
-            }
-            
-            if (reflectionSamples > 0)
-            {
-                indirectLight = accumulatedIndirect / float(reflectionSamples);
-                outColor += color * indirectLight * reflectionQuality;
-            }
-            
-            break;
-        }
-        else if (i < rayDepth - 1)
-        {
-            break;
+            vec3 reflDir = reflect(ray.direction, normal);
+            newDir = normalize(reflDir);
+            vec3 F0 = mix(vec3(0.04), albedo, metallic);
+            throughput *= F0;
+            throughput /= max(pSpec, 1e-6);
         }
         else
         {
-            break;
+            newDir = CosineSampleHemisphere(normal);
+            throughput *= albedo * kd;
+            throughput /= max(1.0 - pSpec, 1e-6);
         }
-        
-        float maxColor = max(max(color.x, color.y), color.z);
-        if (maxColor < 0.01)
+
+        if (bounce >= 2)
+        {
+            float p = clamp(MaxComponent(throughput), 0.05, 0.95);
+            if (GetRandomFloat01() > p)
+                break;
+            throughput /= p;
+        }
+
+        if (MaxComponent(throughput) < 0.001)
             break;
-        
-        float terminationProb = 1.0 - min(maxColor, 0.95);
-        if (GetRandomFloat01() < terminationProb)
-            break;
-        
-        color /= (1.0 - terminationProb);
+
+        ray.origin = position;
+        ray.direction = normalize(newDir);
     }
-    
-    return outColor;
+
+    return ClampMaxLuminance(L, fireflyClampMaxLum);
 }
 
 vec3 ACESToneMapping(vec3 color)
@@ -1235,13 +1744,12 @@ vec3 ACESToneMapping(vec3 color)
     const float D = 0.59;
     const float E = 0.14;
     vec3 result = (color * (A * color + B)) / (color * (C * color + D) + E);
-    result = pow(result, vec3(0.95));
     return clamp(result, 0.0, 1.0);
 }
 
 void main()
 {
-    ivec2 imgResultSize = imageSize(ImgResult);
+    ivec2 imgResultSize = imageSize(ImgCurrent);
     ivec2 imgCoord = ivec2(gl_GlobalInvocationID.xy);
     
     if (imgCoord.x >= imgResultSize.x || imgCoord.y >= imgResultSize.y)
@@ -1251,399 +1759,699 @@ void main()
     
     vec2 uv = (imgCoord + vec2(0.5)) / imgResultSize;
     float depth = texture(DepthTexture, uv).r;
-    float prevDepth = texture(PrevDepthTexture, uv).r;
     vec3 originalColor = texture(ColorTexture, uv).rgb;
+
+    vec3 centerNormal = GetNormal(uv);
     
-    vec3 lastFrameColor = imageLoad(ImgResult, imgCoord).rgb;
-    
-    bool depthChanged = abs(depth - prevDepth) > 0.0003;
     vec3 position = ReconstructPosition(uv, depth);
-    vec3 prevPosition = ReconstructPosition(uv, prevDepth);
-    float posChange = length(position - prevPosition);
-    bool positionChanged = posChange > 0.005;
-    
-    bool anyMovement = depthChanged || positionChanged || cameraMovedSignificantly != 0;
-    bool needsFullUpdate = anyMovement || thisRendererFrame < 2;
+    bool anyMovement = cameraMovedSignificantly != 0;
+    bool shouldReset = resetAccum != 0 || thisRendererFrame < 1;
     
     if (depth >= 1.0 - EPSILON)
     {
-        float blendFactor = (anyMovement || thisRendererFrame < 3) ? 1.0 : 0.15;
-        vec3 finalColor = mix(lastFrameColor, originalColor, blendFactor);
-        imageStore(ImgResult, imgCoord, vec4(finalColor, 1.0));
+        if (pass == 0)
+        {
+            imageStore(ImgCurrent, imgCoord, vec4(originalColor, 1.0));
+            return;
+        }
+        if (pass == 1)
+        {
+            imageStore(ImgHistoryOut, imgCoord, vec4(originalColor, 0.0));
+            imageStore(ImgMomentsOut, imgCoord, vec4(0.0));
+            return;
+        }
+        if (pass == 2)
+        {
+            imageStore(ImgCurrent, imgCoord, vec4(originalColor, 1.0));
+            return;
+        }
+        if (pass == 3)
+        {
+            imageStore(ImgOutput, imgCoord, vec4(originalColor, 1.0));
+            return;
+        }
         return;
     }
-    
-    float distToSurface = length(position - basicDataUBO.ViewPos);
-    float adaptiveSPPFactor = 1.0;
-    if (!anyMovement)
+
+    if (pass == 0)
     {
-        adaptiveSPPFactor = 1.0;
-    }
-    else if (distToSurface < 1.0)
-    {
-        adaptiveSPPFactor = 0.4;
-    }
-    else if (distToSurface < 2.0)
-    {
-        adaptiveSPPFactor = 0.6;
-    }
-    else if (distToSurface < 4.0)
-    {
-        adaptiveSPPFactor = 0.8;
-    }
-    
-    Ray primaryRay;
-    primaryRay.origin = basicDataUBO.ViewPos;
-    primaryRay.direction = normalize(position - basicDataUBO.ViewPos);
-    
-    vec3 lightDir = normalize(basicDataUBO.LightDirection);
-    
-    int actualSPP = max(1, min(SPP, 8));
-    vec3 irradiance = vec3(0.0);
-    float avgDirectLight = 0.0;
-    
-    bool shouldUpdateReflections = (sceneHash != lastSceneHash) || thisRendererFrame < 2 || !anyMovement;
-    int baseSPP = anyMovement ? actualSPP : actualSPP;
-    int totalSPP = max(1, int(float(baseSPP) * adaptiveSPPFactor));
-    
-    if (distToSurface < 1.0 && enableReflections != 0)
-    {
-        totalSPP = max(1, totalSPP / 2);
-    }
-    
-    for (int i = 0; i < totalSPP; i++)
-    {
-        vec2 jitter = vec2(GetRandomFloat01(), GetRandomFloat01()) - 0.5;
-        vec2 uvOffset = (imgCoord + vec2(0.5) + jitter) / imgResultSize;
-        float depth = texture(DepthTexture, uvOffset).r;
-        
-        if (depth >= 1.0 - EPSILON)
+        float distToSurface = length(position - basicDataUBO.ViewPos);
+        float adaptiveSPPFactor = 1.0;
+        if (!anyMovement)
         {
-            continue;
+            adaptiveSPPFactor = 1.0;
+        }
+        else if (distToSurface < 1.0)
+        {
+            adaptiveSPPFactor = 0.4;
+        }
+        else if (distToSurface < 2.0)
+        {
+            adaptiveSPPFactor = 0.6;
+        }
+        else if (distToSurface < 4.0)
+        {
+            adaptiveSPPFactor = 0.8;
         }
         
-        vec3 position = ReconstructPosition(uvOffset, depth);
-        Ray ray;
-        ray.origin = basicDataUBO.ViewPos;
-        vec3 rayDir = normalize(position - basicDataUBO.ViewPos);
+        vec3 lightDir = normalize(basicDataUBO.LightDirection);
+        int actualSPP = max(1, min(SPP, 8));
+        int baseSPP = actualSPP;
+        int totalSPP = max(1, int(float(baseSPP) * adaptiveSPPFactor));
+
+        if (anyMovement && !shouldReset)
+        {
+            int mask = (imgCoord.x + imgCoord.y + thisRendererFrame) & 1;
+            if (mask == 1)
+            {
+                vec4 prev = imageLoad(ImgCurrent, imgCoord);
+                imageStore(ImgCurrent, imgCoord, prev);
+                return;
+            }
+        }
         
-        vec2 randomOffset = vec2(GetRandomFloat01() - 0.5, GetRandomFloat01() - 0.5) * 0.002;
-        vec3 offset = cross(rayDir, vec3(0.0, 1.0, 0.0));
-        if (length(offset) < 0.1)
-            offset = cross(rayDir, vec3(1.0, 0.0, 0.0));
-        offset = normalize(offset);
-        vec3 bitangent = normalize(cross(rayDir, offset));
-        ray.direction = normalize(rayDir + offset * randomOffset.x + bitangent * randomOffset.y);
-        
-        float directLight;
-        irradiance += Radiance(ray, lightDir, directLight);
-        avgDirectLight += directLight;
-    }
-    
-    if (totalSPP != actualSPP && totalSPP > 0)
-    {
-        irradiance *= float(actualSPP) / float(totalSPP);
-        avgDirectLight *= float(actualSPP) / float(totalSPP);
-    }
-    
-    if (totalSPP > 0)
-    {
-        irradiance /= float(totalSPP);
-        avgDirectLight /= float(totalSPP);
+        vec3 sampleRadiance = vec3(0.0);
+        for (int i = 0; i < totalSPP; i++)
+        {
+            vec2 jitter = vec2(
+                BlueNoise(imgCoord, thisRendererFrame),
+                BlueNoise(imgCoord + ivec2(17, 3), thisRendererFrame)
+            ) - 0.5;
+            vec2 uvOffset = (imgCoord + vec2(0.5) + jitter) / imgResultSize;
+            float d = texture(DepthTexture, uvOffset).r;
+            if (d >= 1.0 - EPSILON)
+                continue;
+            vec3 p = ReconstructPosition(uvOffset, d);
+            Ray ray;
+            ray.origin = basicDataUBO.ViewPos;
+            vec3 rayDir = normalize(p - basicDataUBO.ViewPos);
+            ray.direction = rayDir;
+            sampleRadiance += TracePath(ray);
+        }
+        if (totalSPP > 0)
+            sampleRadiance /= float(totalSPP);
+        sampleRadiance = ClampMaxLuminance(sampleRadiance, fireflyClampMaxLum);
+        imageStore(ImgCurrent, imgCoord, vec4(sampleRadiance, float(totalSPP)));
+        return;
     }
 
-    float shadowDarkness = 1.0 - smoothstep(0.0, 0.15, avgDirectLight);
-    shadowDarkness = mix(2.0, 0.0, shadowDarkness);
-    irradiance *= shadowDarkness;
-    
-    vec3 denoisedIrradiance = irradiance;
-    
-    if (thisRendererFrame >= 1)
+    if (pass == 1)
     {
-        vec3 spatialFiltered = vec3(0.0);
-        float totalWeight = 0.0;
-        float centerDepth = depth;
-        vec3 centerPos = position;
-        float centerLuminance = dot(irradiance, vec3(0.299, 0.587, 0.114));
-        
-        float luminanceVariance = 0.0;
-        int sampleCount = 0;
+        vec4 cur = imageLoad(ImgCurrent, imgCoord);
+        vec3 currentRadiance = cur.rgb;
+        float currentW = max(cur.a, 1.0);
+        currentRadiance = ClampMaxLuminance(currentRadiance, fireflyClampMaxLum);
+
+        vec3 history = vec3(0.0);
+        float historyW = 0.0;
+        vec2 prevUv;
+        float sampledPrevDepth = 1.0;
+        bool valid = false;
+
+        if (!shouldReset && cameraMovedSignificantly == 0)
+        {
+            prevUv = uv;
+            valid = true;
+            sampledPrevDepth = texture(PrevDepthTexture, prevUv).r;
+            float depthThreshold = 0.02 + depth * 0.10;
+            if (abs(sampledPrevDepth - depth) > depthThreshold)
+                valid = false;
+        }
+
+        if (!shouldReset && !valid && hasVelocityTexture != 0)
+        {
+            vec2 vel = texture(VelocityTexture, uv).xy;
+            prevUv = uv - vel;
+            valid = prevUv.x > 0.0 && prevUv.x < 1.0 && prevUv.y > 0.0 && prevUv.y < 1.0;
+            if (valid)
+            {
+                sampledPrevDepth = texture(PrevDepthTexture, prevUv).r;
+                float depthThreshold = 0.01 + depth * 0.05;
+                if (cameraMovedSignificantly != 0)
+                    depthThreshold *= 1.5;
+                if (abs(sampledPrevDepth - depth) > depthThreshold)
+                    valid = false;
+            }
+        }
+
+        if (!shouldReset && !valid)
+        {
+            float prevDepthProj;
+            valid = ReprojectToPrev(position, prevUv, prevDepthProj);
+            if (valid)
+            {
+                sampledPrevDepth = texture(PrevDepthTexture, prevUv).r;
+                float depthThreshold = 0.012 + prevDepthProj * 0.06;
+                if (cameraMovedSignificantly != 0)
+                    depthThreshold *= 2.0;
+                if (abs(sampledPrevDepth - prevDepthProj) > depthThreshold)
+                    valid = false;
+            }
+        }
+
+        vec4 prevMoments = vec4(0.0);
+        if (valid)
+        {
+            ivec2 prevCoord = ivec2(prevUv * vec2(imgResultSize));
+            prevCoord = clamp(prevCoord, ivec2(0), imgResultSize - ivec2(1));
+            vec4 h = imageLoad(ImgHistoryIn, prevCoord);
+            history = h.rgb;
+            historyW = h.a;
+            prevMoments = imageLoad(ImgMomentsIn, prevCoord);
+        }
+
+        vec3 minC = vec3(1e30);
+        vec3 maxC = vec3(-1e30);
         for (int dy = -1; dy <= 1; dy++)
         {
             for (int dx = -1; dx <= 1; dx++)
             {
-                ivec2 sampleCoord = imgCoord + ivec2(dx, dy);
-                if (sampleCoord.x < 0 || sampleCoord.x >= imgResultSize.x || 
-                    sampleCoord.y < 0 || sampleCoord.y >= imgResultSize.y)
-                    continue;
-                
-                vec2 sampleUV = (vec2(sampleCoord) + vec2(0.5)) / imgResultSize;
-                float sampleDepth = texture(DepthTexture, sampleUV).r;
-                
-                if (sampleDepth >= 1.0 - EPSILON)
-                    continue;
-                
-                vec3 sampleColor = imageLoad(ImgResult, sampleCoord).rgb;
-                float sampleLuminance = dot(sampleColor, vec3(0.299, 0.587, 0.114));
-                float diff = abs(sampleLuminance - centerLuminance);
-                luminanceVariance += diff;
-                sampleCount++;
+                ivec2 sc = imgCoord + ivec2(dx, dy);
+                sc = clamp(sc, ivec2(0), imgResultSize - ivec2(1));
+                vec3 s = imageLoad(ImgCurrent, sc).rgb;
+                minC = min(minC, s);
+                maxC = max(maxC, s);
             }
         }
-        
-        if (sampleCount > 0)
+        vec3 expand = (maxC - minC) * 0.05;
+        minC -= expand;
+        maxC += expand;
+        history = clamp(history, minC, maxC);
+
+        float curLum = Luminance(currentRadiance);
+        float histLum = Luminance(history);
+        history = ClampFireflies(history, curLum);
+        if (histLum > max(25.0, curLum * 6.0 + 1.0))
         {
-            luminanceVariance /= float(sampleCount);
+            history *= max(25.0, curLum * 6.0 + 1.0) / max(histLum, 1e-6);
         }
-        
-        bool isReflection = luminanceVariance > 0.15;
-        int radius = isReflection ? 2 : 1;
-        float blendFactor = anyMovement ? 0.4 : (isReflection ? 0.6 : 0.5);
-        float luminanceWeightScale = isReflection ? 0.5 : 0.7;
-        
-        float kernel[3] = float[3](1.0, 0.666, 0.333);
-        
-        for (int dy = -radius; dy <= radius; dy++)
+
+        float m1 = prevMoments.x;
+        float m2 = prevMoments.y;
+        float variance = max(m2 - m1 * m1, 0.0);
+
+        float baseAlpha = currentW / max(historyW + currentW, currentW);
+        float minAlpha = anyMovement ? 0.06 : 0.01;
+        float maxAlpha = anyMovement ? 0.22 : 0.08;
+        float alpha = clamp(baseAlpha, minAlpha, maxAlpha);
+
+        float lumFactor = clamp(Luminance(currentRadiance), 0.0, 10.0);
+        float shadowFactor = 1.0 - smoothstep(0.08, 0.45, lumFactor);
+        alpha *= mix(0.35, 1.0, 1.0 - shadowFactor);
+
+        float varianceBoost = clamp(sqrt(variance) / max(lumFactor, 0.15), 0.0, 1.0);
+        float alphaHi = anyMovement ? 0.30 : 0.14;
+        alpha = mix(alpha, alphaHi, varianceBoost);
+
+        if (!valid)
         {
-            for (int dx = -radius; dx <= radius; dx++)
-            {
-                ivec2 sampleCoord = imgCoord + ivec2(dx, dy);
-                if (sampleCoord.x < 0 || sampleCoord.x >= imgResultSize.x || 
-                    sampleCoord.y < 0 || sampleCoord.y >= imgResultSize.y)
-                    continue;
-                
-                vec2 sampleUV = (vec2(sampleCoord) + vec2(0.5)) / imgResultSize;
-                float sampleDepth = texture(DepthTexture, sampleUV).r;
-                
-                if (sampleDepth >= 1.0 - EPSILON)
-                    continue;
-                
-                vec3 sampleColor = imageLoad(ImgResult, sampleCoord).rgb;
-                
-                if (dx == 0 && dy == 0)
-                {
-                    sampleColor = irradiance;
-                }
-                
-                vec3 samplePos = ReconstructPosition(sampleUV, sampleDepth);
-                float sampleLuminance = dot(sampleColor, vec3(0.299, 0.587, 0.114));
-                
-                float depthDiff = abs(sampleDepth - centerDepth);
-                float posDist = length(samplePos - centerPos);
-                int spatialDist = abs(dx) + abs(dy);
-                float luminanceDiff = abs(sampleLuminance - centerLuminance);
-                
-                float depthWeight = exp(-depthDiff * 80.0);
-                float posWeight = exp(-posDist * 1.5);
-                float spatialKernel = spatialDist < 3 ? kernel[spatialDist] : 0.0;
-                float luminanceWeight = exp(-luminanceDiff * luminanceWeightScale);
-                
-                float weight = depthWeight * posWeight * spatialKernel * luminanceWeight;
-                spatialFiltered += sampleColor * weight;
-                totalWeight += weight;
-            }
+            history = currentRadiance;
+            historyW = 0.0;
+            m1 = curLum;
+            m2 = curLum * curLum;
+            variance = 0.0;
+            alpha = 1.0;
         }
-        
-        if (totalWeight > 0.001)
-        {
-            spatialFiltered /= totalWeight;
-            denoisedIrradiance = mix(irradiance, spatialFiltered, blendFactor);
-        }
+
+        vec3 blended = mix(history, currentRadiance, alpha);
+        float newW = min(historyW + currentW, float(maxAccumulatedSamples));
+
+        float lumBlended = Luminance(blended);
+        float momentsAlpha = alpha;
+        float newM1 = mix(m1, lumBlended, momentsAlpha);
+        float newM2 = mix(m2, lumBlended * lumBlended, momentsAlpha);
+
+        imageStore(ImgHistoryOut, imgCoord, vec4(blended, newW));
+        imageStore(ImgMomentsOut, imgCoord, vec4(newM1, newM2, 0.0, 0.0));
+        imageStore(ImgCurrent, imgCoord, vec4(blended, newW));
+        return;
     }
-    
-    bool geometryChanged = (sceneHash != lastSceneHash);
-    
-    vec3 finalColor;
-    if (length(lastFrameColor) < 0.001 || geometryChanged || anyMovement || thisRendererFrame < 2)
+
+    if (pass == 2)
     {
-        finalColor = denoisedIrradiance;
+        vec4 hist = imageLoad(ImgCurrent, imgCoord);
+        vec4 mo = imageLoad(ImgMomentsOut, imgCoord);
+        float variance = max(mo.y - mo.x * mo.x, 0.0);
+        float sigma = sqrt(variance);
+        vec3 filtered = AtrousFilter(imgCoord, max(atrousStepSize, 1), centerNormal, depth, position, sigma);
+        imageStore(ImgCurrent, imgCoord, vec4(filtered, hist.a));
+        return;
     }
-    else
+
+    if (pass == 3)
     {
-        vec3 colorDiff = abs(denoisedIrradiance - lastFrameColor);
-        float luminanceDiff = dot(colorDiff, vec3(0.299, 0.587, 0.114));
-        
-        float adaptiveWeight;
-        if (luminanceDiff > 0.25)
+        if (anyMovement)
         {
-            adaptiveWeight = 0.6;
+            vec3 c = imageLoad(ImgCurrent, imgCoord).rgb;
+            c = ClampMaxLuminance(c, fireflyClampMaxLum);
+            c *= max(Exposure, 0.0);
+            vec3 mapped = ACESToneMapping(c);
+            mapped = pow(mapped, vec3(1.0 / 2.2));
+            mapped += vec3(GetRandomFloat01() - 0.5) * (1.0 / 255.0);
+            mapped = clamp(mapped, 0.0, 1.0);
+            imageStore(ImgOutput, imgCoord, vec4(mapped, 1.0));
+            return;
         }
-        else if (luminanceDiff > 0.15)
-        {
-            adaptiveWeight = 0.4;
-        }
-        else
-        {
-            float frameWeight = 1.0 / float(thisRendererFrame + 1);
-            adaptiveWeight = min(frameWeight * 3.0, 0.35);
-        }
-        
-        finalColor = mix(lastFrameColor, denoisedIrradiance, adaptiveWeight);
+        vec3 c = imageLoad(ImgCurrent, imgCoord).rgb;
+        c = ClampMaxLuminance(c, fireflyClampMaxLum);
+        c *= max(Exposure, 0.0);
+        vec3 mapped = ACESToneMapping(c);
+        mapped = pow(mapped, vec3(1.0 / 2.2));
+        imageStore(ImgOutput, imgCoord, vec4(mapped, 1.0));
+        return;
     }
-    
-    finalColor *= 1.2;
-    
-    finalColor = ACESToneMapping(finalColor);
-    finalColor = pow(finalColor, vec3(1.0 / 2.2));
-    finalColor *= 1.1;
-    
-    imageStore(ImgResult, imgCoord, vec4(finalColor, 1.0));
+
+    imageStore(ImgOutput, imgCoord, vec4(originalColor, 1.0));
 }
 ";
 
-        _computeShader = new Shader(computeShaderSource);
+string traceSource = computeShaderSource.Replace("uniform int pass;", "const int pass = 0;");
+string temporalSource = computeShaderSource.Replace("uniform int pass;", "const int pass = 1;");
+string atrousSource = computeShaderSource.Replace("uniform int pass;", "const int pass = 2;");
+string compositeSource = computeShaderSource.Replace("uniform int pass;", "const int pass = 3;");
+
+_traceShader = new Shader(traceSource);
+_temporalShader = new Shader(temporalSource);
+_atrousShader = new Shader(atrousSource);
+_compositeShader = new Shader(compositeSource);
+}
+
+public void ResetRenderer()
+{
+    _needsFullReset = true;
+    _hasPrevViewProjection = false;
+}
+
+public override void Apply(uint sourceTexture, uint targetFramebuffer, int width, int height)
+{
+    if (!Enabled || _traceShader == null || _temporalShader == null || _atrousShader == null || _compositeShader == null || !_settings.Enabled || _camera == null)
+        return;
+
+    if (_currentScene != null)
+    {
+        UpdateScene(_currentScene);
     }
 
-    public void ResetRenderer()
+    if (_width != width || _height != height)
     {
-        _needsFullReset = true;
+        Resize(width, height);
     }
 
-    public override void Apply(uint sourceTexture, uint targetFramebuffer, int width, int height)
+    UpdateBasicDataUBO();
+            bool cameraMoved = _cameraMovedSignificantly || _cameraStillFrames < 3;
+            int effectiveRayDepth = cameraMoved ? System.Math.Min(System.Math.Max(1, _settings.RayDepth), 2) : _settings.RayDepth;
+            int effectiveSpp = cameraMoved ? 1 : System.Math.Clamp(_settings.SamplesPerPixel, 1, 8);
+
+            if (_needsFullReset)
+            {
+                _frameCount = 0;
+                _hasPrevViewProjection = false;
+
+                float[] clearColor = { 0f, 0f, 0f, 0f };
+                if (_diffuseAccumTexture != 0)
+                    GL.ClearTexImage(_diffuseAccumTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_diffuseAccumTextureB != 0)
+                    GL.ClearTexImage(_diffuseAccumTextureB, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_diffuseMomentsTexture != 0)
+                    GL.ClearTexImage(_diffuseMomentsTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_diffuseMomentsTextureB != 0)
+                    GL.ClearTexImage(_diffuseMomentsTextureB, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_diffuseCurrentTexture != 0)
+                    GL.ClearTexImage(_diffuseCurrentTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+
+                if (_specularAccumTexture != 0)
+                    GL.ClearTexImage(_specularAccumTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_specularAccumTextureB != 0)
+                    GL.ClearTexImage(_specularAccumTextureB, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_specularMomentsTexture != 0)
+                    GL.ClearTexImage(_specularMomentsTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_specularMomentsTextureB != 0)
+                    GL.ClearTexImage(_specularMomentsTextureB, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+                if (_specularCurrentTexture != 0)
+                    GL.ClearTexImage(_specularCurrentTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+
+        if (_albedoTexture != 0)
+            GL.ClearTexImage(_albedoTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+        if (_normalRoughnessTexture != 0)
+            GL.ClearTexImage(_normalRoughnessTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+        if (_hitDistanceTexture != 0)
+            GL.ClearTexImage(_hitDistanceTexture, 0, PixelFormat.Rgba, PixelType.Float, clearColor);
+    }
+
+    var validLights = new List<(Light light, float weight)>(_lights.Length);
+    for (int i = 0; i < _lights.Length; i++)
     {
-        if (!Enabled || _computeShader == null || !_settings.Enabled || _camera == null)
-            return;
+        var l = _lights[i];
+        if (l == null || !l.Enabled || l.GameObject?.Active != true)
+            continue;
+        float w = ComputeLightWeight(l);
+        if (w <= 0.0f)
+            continue;
+        validLights.Add((l, w));
+    }
 
-        if (_currentScene != null)
-        {
-            UpdateScene(_currentScene);
-        }
+    int lightCount = System.Math.Min(validLights.Count, MAX_LIGHTS);
+    EnsureLightCdfCapacity(lightCount);
 
-        if (_width != width || _height != height)
-        {
-            Resize(width, height);
-        }
+    int[] lightTypes = lightCount > 0 ? new int[lightCount] : Array.Empty<int>();
+    float[] lightDirections = lightCount > 0 ? new float[lightCount * 3] : Array.Empty<float>();
+    float[] lightPositions = lightCount > 0 ? new float[lightCount * 3] : Array.Empty<float>();
+    float[] lightColors = lightCount > 0 ? new float[lightCount * 3] : Array.Empty<float>();
+    float[] lightRanges = lightCount > 0 ? new float[lightCount] : Array.Empty<float>();
+    float[] spotCosAngles = lightCount > 0 ? new float[lightCount] : Array.Empty<float>();
 
-        UpdateBasicDataUBO();
+    float lightWeightSum = 0.0f;
+    for (int i = 0; i < lightCount; i++)
+    {
+        var l = validLights[i].light;
+        float w = validLights[i].weight;
+        _lightWeights[i] = w;
+        lightWeightSum += w;
 
-        _computeShader.Use();
-        _computeShader.SetInt("rayDepth", _settings.RayDepth);
-        _computeShader.SetInt("SPP", _settings.SamplesPerPixel);
-        _computeShader.SetInt("thisRendererFrame", _frameCount);
-        _computeShader.SetVector2("screenSize", new Vector2(_width, _height));
-        _computeShader.SetInt("triangleCount", _triangleCount);
-        _computeShader.SetInt("bvhNodeCount", _bvhNodeCount);
-        _computeShader.SetInt("sceneHash", _sceneHash);
-        _computeShader.SetInt("lastSceneHash", _lastSceneHash);
-        _computeShader.SetInt("enableDirectLight", _settings.EnableDirectLight ? 1 : 0);
-        _computeShader.SetInt("enableShadows", _settings.EnableShadows ? 1 : 0);
-        _computeShader.SetInt("enableReflections", _settings.EnableReflections ? 1 : 0);
+        lightTypes[i] = (int)l.Type;
+
+        Vector3 dir = l.WorldDirection;
+        float dirLen = dir.Length;
+        if (dirLen > 0.0001f)
+            dir /= dirLen;
+
+        int o3 = i * 3;
+        lightDirections[o3 + 0] = dir.X;
+        lightDirections[o3 + 1] = dir.Y;
+        lightDirections[o3 + 2] = dir.Z;
+        lightPositions[o3 + 0] = l.WorldPosition.X;
+        lightPositions[o3 + 1] = l.WorldPosition.Y;
+        lightPositions[o3 + 2] = l.WorldPosition.Z;
+        lightColors[o3 + 0] = l.LightColor.X;
+        lightColors[o3 + 1] = l.LightColor.Y;
+        lightColors[o3 + 2] = l.LightColor.Z;
+        lightRanges[i] = l.Range;
+        spotCosAngles[i] = l.SpotCosAngle;
+    }
+
+    float cumulative = 0.0f;
+    for (int i = 0; i < lightCount; i++)
+    {
+        cumulative += _lightWeights[i];
+        _lightCdf[i] = cumulative;
+    }
+
+    uint diffuseHistoryA = _diffuseAccumTexture;
+    uint diffuseHistoryB = _diffuseAccumTextureB;
+    uint diffuseMomentsA = _diffuseMomentsTexture;
+    uint diffuseMomentsB = _diffuseMomentsTextureB;
+    uint diffuseHistoryIn = _historyPing ? diffuseHistoryB : diffuseHistoryA;
+    uint diffuseHistoryOut = _historyPing ? diffuseHistoryA : diffuseHistoryB;
+    uint diffuseMomentsIn = _historyPing ? diffuseMomentsB : diffuseMomentsA;
+    uint diffuseMomentsOut = _historyPing ? diffuseMomentsA : diffuseMomentsB;
+
+    uint specularHistoryA = _specularAccumTexture;
+    uint specularHistoryB = _specularAccumTextureB;
+    uint specularMomentsA = _specularMomentsTexture;
+    uint specularMomentsB = _specularMomentsTextureB;
+    uint specularHistoryIn = _historyPing ? specularHistoryB : specularHistoryA;
+    uint specularHistoryOut = _historyPing ? specularHistoryA : specularHistoryB;
+    uint specularMomentsIn = _historyPing ? specularMomentsB : specularMomentsA;
+    uint specularMomentsOut = _historyPing ? specularMomentsA : specularMomentsB;
+
+    if (_triangleSSBO != 0)
+        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, 1, _triangleSSBO);
+    if (_bvhSSBO != 0)
+        GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, 2, _bvhSSBO);
+
+    GL.BindImageTexture(0, _resultTexture, 0, false, 0, TextureAccess.WriteOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(1, _diffuseCurrentTexture, 0, false, 0, TextureAccess.ReadWrite, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(2, diffuseHistoryIn, 0, false, 0, TextureAccess.ReadOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(3, diffuseHistoryOut, 0, false, 0, TextureAccess.ReadWrite, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(4, diffuseMomentsIn, 0, false, 0, TextureAccess.ReadOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(5, diffuseMomentsOut, 0, false, 0, TextureAccess.ReadWrite, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(6, _specularCurrentTexture, 0, false, 0, TextureAccess.ReadWrite, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(7, specularHistoryIn, 0, false, 0, TextureAccess.ReadOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(8, specularHistoryOut, 0, false, 0, TextureAccess.ReadWrite, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(9, specularMomentsIn, 0, false, 0, TextureAccess.ReadOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(10, specularMomentsOut, 0, false, 0, TextureAccess.ReadWrite, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(11, _albedoTexture, 0, false, 0, TextureAccess.WriteOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(12, _normalRoughnessTexture, 0, false, 0, TextureAccess.WriteOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+    GL.BindImageTexture(13, _hitDistanceTexture, 0, false, 0, TextureAccess.WriteOnly, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
+
+    GL.ActiveTexture(TextureUnit.Texture0);
+    GL.BindTexture(TextureTarget.Texture2D, _depthTexture);
+    GL.ActiveTexture(TextureUnit.Texture1);
+    GL.BindTexture(TextureTarget.Texture2D, _colorTexture);
+    GL.ActiveTexture(TextureUnit.Texture2);
+    GL.BindTexture(TextureTarget.Texture2D, _prevDepthTexture);
+    GL.ActiveTexture(TextureUnit.Texture3);
+    GL.BindTexture(TextureTarget.Texture2D, _normalTexture);
+    GL.ActiveTexture(TextureUnit.Texture4);
+    GL.BindTexture(TextureTarget.Texture2D, _velocityTexture);
+
+    void UseAndSetCommon(Shader shader)
+    {
+        shader.Use();
+        shader.SetInt("rayDepth", effectiveRayDepth);
+        shader.SetInt("SPP", effectiveSpp);
+        shader.SetInt("thisRendererFrame", _frameCount);
+        shader.SetVector2("screenSize", new Vector2(_width, _height));
+        shader.SetInt("triangleCount", _triangleCount);
+        shader.SetInt("bvhNodeCount", _bvhNodeCount);
+        shader.SetInt("sceneHash", _sceneHash);
+        shader.SetInt("lastSceneHash", _lastSceneHash);
+        shader.SetInt("enableDirectLight", _settings.EnableDirectLight ? 1 : 0);
+        shader.SetInt("enableShadows", _settings.EnableShadows ? 1 : 0);
+        shader.SetInt("enableReflections", _settings.EnableReflections ? 1 : 0);
+        shader.SetInt("cameraMovedSignificantly", cameraMoved ? 1 : 0);
+        shader.SetInt("maxAccumulatedSamples", System.Math.Max(1, _settings.MaxSamples));
+        shader.SetInt("resetAccum", _needsFullReset ? 1 : 0);
+        shader.SetFloat("Exposure", 1.0f);
+
+        int effectiveDirectLightSamples = cameraMoved ? 1 : System.Math.Clamp(_settings.DirectLightSamples, 1, 2);
+        shader.SetInt("directLightSamples", effectiveDirectLightSamples);
+        shader.SetFloat("specularProbability", System.Math.Clamp(_settings.SpecularProbability, 0.0f, 1.0f));
+        shader.SetFloat("fireflyClampMaxLum", System.Math.Max(1.0f, _settings.FireflyClampMaxLuminance));
 
         bool shouldUpdateReflections = (_sceneHash != _lastSceneHash) || _frameCount < 2 || _needsFullReset;
-        _computeShader.SetInt("shouldUpdateReflections", shouldUpdateReflections ? 1 : 0);
+        shader.SetInt("shouldUpdateReflections", shouldUpdateReflections ? 1 : 0);
+        shader.SetFloat("reflectionDistanceThreshold", 5.0f);
 
-        float reflectionDistanceThreshold = 5.0f;
-        _computeShader.SetFloat("reflectionDistanceThreshold", reflectionDistanceThreshold);
+        shader.SetInt("lightType", _lightType);
+        shader.SetVector3("lightPosition", _lightPosition);
+        shader.SetFloat("lightRange", _lightRange);
+        shader.SetFloat("spotCosAngle", _spotCosAngle);
+        shader.SetFloat("lightWeightSum", lightWeightSum);
+        shader.SetInt("lightCount", lightCount);
 
-        _computeShader.SetInt("cameraMovedSignificantly", _cameraMovedSignificantly ? 1 : 0);
-        _cameraMovedSignificantly = false;
-
-        GL.BindBufferBase(BufferRangeTarget.UniformBuffer, 0, _basicDataUBO);
-
-        if (_triangleSSBO != 0)
-            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, 1, _triangleSSBO);
-        if (_bvhSSBO != 0)
-            GL.BindBufferBase(BufferRangeTarget.ShaderStorageBuffer, 2, _bvhSSBO);
-
-        GL.BindImageTexture(0, _resultTexture, 0, false, 0, TextureAccess.ReadWrite, (SizedInternalFormat)PixelInternalFormat.Rgba32f);
-
-        GL.ActiveTexture(TextureUnit.Texture0);
-        GL.BindTexture(TextureTarget.Texture2D, _depthTexture);
-        int depthLocation = _computeShader.GetUniformLocation("DepthTexture");
-        if (depthLocation >= 0)
+        int GetArrayLoc(string name)
         {
-            GL.Uniform1(depthLocation, 0);
+            int loc = shader.GetUniformLocation(name);
+            if (loc >= 0)
+                return loc;
+            return shader.GetUniformLocation(name + "[0]");
         }
 
-        GL.ActiveTexture(TextureUnit.Texture1);
-        GL.BindTexture(TextureTarget.Texture2D, _colorTexture);
-        int colorLocation = _computeShader.GetUniformLocation("ColorTexture");
-        if (colorLocation >= 0)
+        if (lightCount > 0)
         {
-            GL.Uniform1(colorLocation, 1);
+            int ltLoc = GetArrayLoc("lightTypes");
+            if (ltLoc >= 0) GL.Uniform1(ltLoc, lightCount, lightTypes);
+            int ldLoc = GetArrayLoc("lightDirections");
+            if (ldLoc >= 0) GL.Uniform3(ldLoc, lightCount, lightDirections);
+            int lpLoc = GetArrayLoc("lightPositions");
+            if (lpLoc >= 0) GL.Uniform3(lpLoc, lightCount, lightPositions);
+            int lcLoc = GetArrayLoc("lightColors");
+            if (lcLoc >= 0) GL.Uniform3(lcLoc, lightCount, lightColors);
+            int lrLoc = GetArrayLoc("lightRanges");
+            if (lrLoc >= 0) GL.Uniform1(lrLoc, lightCount, lightRanges);
+            int scLoc = GetArrayLoc("spotCosAngles");
+            if (scLoc >= 0) GL.Uniform1(scLoc, lightCount, spotCosAngles);
+            int cdfLoc = GetArrayLoc("lightCdf");
+            if (cdfLoc >= 0) GL.Uniform1(cdfLoc, lightCount, _lightCdf);
+            int lwLoc = GetArrayLoc("lightWeights");
+            if (lwLoc >= 0) GL.Uniform1(lwLoc, lightCount, _lightWeights);
         }
 
-        GL.ActiveTexture(TextureUnit.Texture2);
-        GL.BindTexture(TextureTarget.Texture2D, _prevDepthTexture);
-        int prevDepthLocation = _computeShader.GetUniformLocation("PrevDepthTexture");
-        if (prevDepthLocation >= 0)
-        {
-            GL.Uniform1(prevDepthLocation, 2);
-        }
+        shader.SetMatrix4("PrevViewProjection", _prevViewProjectionMatrix);
+        shader.SetInt("hasNormalTexture", _normalTexture != 0 ? 1 : 0);
+        shader.SetInt("hasVelocityTexture", _velocityTexture != 0 ? 1 : 0);
 
-        int groupsX = (_width + LOCAL_SIZE_X - 1) / LOCAL_SIZE_X;
-        int groupsY = (_height + LOCAL_SIZE_Y - 1) / LOCAL_SIZE_Y;
+        int depthLoc = shader.GetUniformLocation("DepthTexture");
+        if (depthLoc >= 0) GL.Uniform1(depthLoc, 0);
+        int colorLoc = shader.GetUniformLocation("ColorTexture");
+        if (colorLoc >= 0) GL.Uniform1(colorLoc, 1);
+        int prevDepthLoc = shader.GetUniformLocation("PrevDepthTexture");
+        if (prevDepthLoc >= 0) GL.Uniform1(prevDepthLoc, 2);
+        int normalLoc = shader.GetUniformLocation("NormalTexture");
+        if (normalLoc >= 0) GL.Uniform1(normalLoc, 3);
+        int velLoc = shader.GetUniformLocation("VelocityTexture");
+        if (velLoc >= 0) GL.Uniform1(velLoc, 4);
+    }
+
+    int groupsX = (_width + LOCAL_SIZE_X - 1) / LOCAL_SIZE_X;
+    int groupsY = (_height + LOCAL_SIZE_Y - 1) / LOCAL_SIZE_Y;
+
+    UseAndSetCommon(_traceShader);
+    GL.DispatchCompute(groupsX, groupsY, 1);
+    GL.MemoryBarrier(MemoryBarrierFlags.ShaderImageAccessBarrierBit | MemoryBarrierFlags.TextureFetchBarrierBit);
+
+    if (!cameraMoved)
+    {
+        UseAndSetCommon(_temporalShader);
         GL.DispatchCompute(groupsX, groupsY, 1);
+        GL.MemoryBarrier(MemoryBarrierFlags.ShaderImageAccessBarrierBit | MemoryBarrierFlags.TextureFetchBarrierBit);
+        _historyPing = !_historyPing;
 
-        GL.MemoryBarrier(MemoryBarrierFlags.TextureFetchBarrierBit);
+        UseAndSetCommon(_atrousShader);
+        _atrousShader.SetInt("atrousStepSize", 1);
+        GL.DispatchCompute(groupsX, groupsY, 1);
+        GL.MemoryBarrier(MemoryBarrierFlags.ShaderImageAccessBarrierBit | MemoryBarrierFlags.TextureFetchBarrierBit);
 
-        uint tempFBORead = (uint)GL.GenFramebuffer();
-        uint tempFBODraw = (uint)GL.GenFramebuffer();
-
-        GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, tempFBORead);
-        GL.FramebufferTexture2D(FramebufferTarget.ReadFramebuffer, FramebufferAttachment.DepthAttachment, TextureTarget.Texture2D, _depthTexture, 0);
-
-        GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, tempFBODraw);
-        GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment, TextureTarget.Texture2D, _prevDepthTexture, 0);
-
-        GL.BlitFramebuffer(0, 0, _width, _height, 0, 0, _width, _height, ClearBufferMask.DepthBufferBit, BlitFramebufferFilter.Nearest);
-
-        GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, 0);
-        GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, 0);
-        GL.DeleteFramebuffer(tempFBORead);
-        GL.DeleteFramebuffer(tempFBODraw);
-
-        _frameCount++;
-        _needsFullReset = false;
-    }
-
-    public void Resize(int width, int height)
-    {
-        if (_width == width && _height == height)
-            return;
-
-        _width = width;
-        _height = height;
-
-        GL.BindTexture(TextureTarget.Texture2D, _resultTexture);
-        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
-        GL.BindTexture(TextureTarget.Texture2D, 0);
-
-        GL.BindTexture(TextureTarget.Texture2D, _prevDepthTexture);
-        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.DepthComponent32f, _width, _height, 0, PixelFormat.DepthComponent, PixelType.Float, IntPtr.Zero);
-        GL.BindTexture(TextureTarget.Texture2D, 0);
-
-        _needsFullReset = true;
-    }
-
-
-    protected override void DisposeEffect(bool disposing)
-    {
-        if (disposing)
+        if (_frameCount < 32)
         {
-            GL.DeleteTexture(_resultTexture);
-            GL.DeleteTexture(_prevDepthTexture);
-            GL.DeleteBuffer(_basicDataUBO);
-            GL.DeleteBuffer(_triangleSSBO);
-            GL.DeleteBuffer(_bvhSSBO);
-            _computeShader?.Dispose();
+            UseAndSetCommon(_atrousShader);
+            _atrousShader.SetInt("atrousStepSize", 2);
+            GL.DispatchCompute(groupsX, groupsY, 1);
+            GL.MemoryBarrier(MemoryBarrierFlags.ShaderImageAccessBarrierBit | MemoryBarrierFlags.TextureFetchBarrierBit);
         }
     }
 
-    private struct Triangle
-    {
-        public Vector3 V0, V1, V2;
-        public Vector3 N0, N1, N2;
-        public Vector3 Albedo;
-    }
+    UseAndSetCommon(_compositeShader);
+    GL.DispatchCompute(groupsX, groupsY, 1);
+    GL.MemoryBarrier(MemoryBarrierFlags.ShaderImageAccessBarrierBit | MemoryBarrierFlags.TextureFetchBarrierBit);
 
-    private struct BVHNode
+    GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, _depthCopyReadFbo);
+    GL.FramebufferTexture2D(FramebufferTarget.ReadFramebuffer, FramebufferAttachment.DepthAttachment, TextureTarget.Texture2D, _depthTexture, 0);
+    GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, _depthCopyDrawFbo);
+    GL.FramebufferTexture2D(FramebufferTarget.DrawFramebuffer, FramebufferAttachment.DepthAttachment, TextureTarget.Texture2D, _prevDepthTexture, 0);
+    GL.BlitFramebuffer(0, 0, _width, _height, 0, 0, _width, _height, ClearBufferMask.DepthBufferBit, BlitFramebufferFilter.Nearest);
+    GL.BindFramebuffer(FramebufferTarget.ReadFramebuffer, 0);
+    GL.BindFramebuffer(FramebufferTarget.DrawFramebuffer, 0);
+
+    _prevViewProjectionMatrix = _camera.ViewProjectionMatrix;
+    _hasPrevViewProjection = true;
+    _cameraMovedSignificantly = false;
+    _frameCount++;
+    _needsFullReset = false;
+}
+
+public void Resize(int width, int height)
+{
+    if (_width == width && _height == height)
+        return;
+
+    _width = width;
+    _height = height;
+
+    GL.BindTexture(TextureTarget.Texture2D, _resultTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _diffuseAccumTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _diffuseAccumTextureB);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _diffuseMomentsTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _diffuseMomentsTextureB);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _diffuseCurrentTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _specularAccumTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _specularAccumTextureB);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _specularMomentsTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _specularMomentsTextureB);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _specularCurrentTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _albedoTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _normalRoughnessTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _hitDistanceTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba32f, _width, _height, 0, PixelFormat.Rgba, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    GL.BindTexture(TextureTarget.Texture2D, _prevDepthTexture);
+    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.DepthComponent32f, _width, _height, 0, PixelFormat.DepthComponent, PixelType.Float, IntPtr.Zero);
+    GL.BindTexture(TextureTarget.Texture2D, 0);
+
+    _needsFullReset = true;
+    _hasPrevViewProjection = false;
+    _historyPing = false;
+}
+
+protected override void DisposeEffect(bool disposing)
+{
+    if (disposing)
     {
-        public Vector3 Min;
-        public Vector3 Max;
-        public int LeftChild;
-        public int RightChild;
-        public int TriangleIndex;
+        GL.DeleteTexture(_resultTexture);
+        GL.DeleteTexture(_diffuseAccumTexture);
+        GL.DeleteTexture(_diffuseAccumTextureB);
+        GL.DeleteTexture(_diffuseMomentsTexture);
+        GL.DeleteTexture(_diffuseMomentsTextureB);
+        GL.DeleteTexture(_diffuseCurrentTexture);
+        GL.DeleteTexture(_specularAccumTexture);
+        GL.DeleteTexture(_specularAccumTextureB);
+        GL.DeleteTexture(_specularMomentsTexture);
+        GL.DeleteTexture(_specularMomentsTextureB);
+        GL.DeleteTexture(_specularCurrentTexture);
+        GL.DeleteTexture(_albedoTexture);
+        GL.DeleteTexture(_normalRoughnessTexture);
+        GL.DeleteTexture(_hitDistanceTexture);
+        GL.DeleteTexture(_prevDepthTexture);
+        GL.DeleteBuffer(_basicDataUBO);
+        GL.DeleteBuffer(_triangleSSBO);
+        GL.DeleteBuffer(_bvhSSBO);
+        if (_depthCopyReadFbo != 0) GL.DeleteFramebuffer(_depthCopyReadFbo);
+        if (_depthCopyDrawFbo != 0) GL.DeleteFramebuffer(_depthCopyDrawFbo);
+        _traceShader?.Dispose();
+        _temporalShader?.Dispose();
+        _atrousShader?.Dispose();
+        _compositeShader?.Dispose();
     }
 }
 
+private struct Triangle
+{
+    public Vector3 V0, V1, V2;
+    public Vector3 N0, N1, N2;
+    public Vector3 Albedo;
+    public float Metallic;
+    public float Roughness;
+    public float Specular;
+    public Vector3 Emission;
+}
+
+private struct BVHNode
+{
+    public Vector3 Min;
+    public Vector3 Max;
+    public int LeftChild;
+    public int RightChild;
+    public int TriangleIndex;
+}
+}

@@ -1,24 +1,21 @@
 using System;
-using OpenTK.Windowing.Common;
-using OpenTK.Windowing.Desktop;
-using OpenTK.Windowing.GraphicsLibraryFramework;
 using Engine.Core;
 using Engine.Graphics;
 using Engine.Math;
 
 namespace Engine.Editor;
 
-public class FreeLookCameraController
+public sealed class FreeLookCameraController
 {
-    private Camera _camera;
+    private readonly Camera _camera;
     private float _yaw = -90.0f;
-    private float _pitch = 0.0f;
+    private float _pitch;
     private float _movementSpeed = 5.0f;
     private float _rotationSensitivity = 0.1f;
     private float _zoomSensitivity = 0.3f;
     private float _speedScrollSensitivity = 2.0f;
     private bool _firstMouse = true;
-    private bool _mouseCaptured = false;
+    private bool _mouseCaptured;
 
     public float MovementSpeed
     {
@@ -32,26 +29,24 @@ public class FreeLookCameraController
         set => _rotationSensitivity = MathF.Max(0.01f, value);
     }
 
+    public bool IsCapturing => _mouseCaptured;
+
     public FreeLookCameraController(Camera camera)
     {
-        _camera = camera;
+        _camera = camera ?? throw new ArgumentNullException(nameof(camera));
     }
-
-    public bool IsCapturing => _mouseCaptured;
 
     private const int RightMouseButton = 1;
 
-    public void Update(GameWindow window, float deltaTime, bool canCaptureMouse = true)
+    public void Update(float deltaTime, bool canCaptureMouse = true)
     {
         if (!canCaptureMouse && !_mouseCaptured)
-        {
             return;
-        }
 
         if (!_mouseCaptured && canCaptureMouse && Input.GetMouseButtonDown(RightMouseButton))
         {
+            SyncFromCamera();
             _mouseCaptured = true;
-            window.CursorState = CursorState.Grabbed;
             _firstMouse = true;
             Input.OverrideMousePosition(Input.MousePosition);
         }
@@ -59,7 +54,6 @@ public class FreeLookCameraController
         if (_mouseCaptured && Input.GetMouseButtonUp(RightMouseButton))
         {
             _mouseCaptured = false;
-            window.CursorState = CursorState.Normal;
         }
 
         if (_mouseCaptured)
@@ -68,6 +62,23 @@ public class FreeLookCameraController
             ProcessMouseMovement();
             ProcessKeyboardInput(deltaTime);
         }
+    }
+
+    public void SyncFromCamera()
+    {
+        Vector3 forward = _camera.Forward;
+        forward = forward.Normalized();
+
+        float pitchRad = MathF.Asin(System.Math.Clamp(forward.Y, -1.0f, 1.0f));
+        float yawRad = MathF.Atan2(-forward.X, -forward.Z);
+
+        _yaw = yawRad * (180.0f / MathF.PI);
+        _pitch = pitchRad * (180.0f / MathF.PI);
+
+        if (_pitch > 89.0f)
+            _pitch = 89.0f;
+        if (_pitch < -89.0f)
+            _pitch = -89.0f;
     }
 
     private void ProcessMouseMovement()
@@ -101,7 +112,7 @@ public class FreeLookCameraController
 
         float yawRad = _yaw * MathF.PI / 180.0f;
         float pitchRad = _pitch * MathF.PI / 180.0f;
-        
+
         Quaternion yawRotation = Quaternion.FromAxisAngle(Vector3.Up, yawRad);
         Quaternion pitchRotation = Quaternion.FromAxisAngle(Vector3.Right, pitchRad);
         _camera.Rotation = yawRotation * pitchRotation;
@@ -152,4 +163,3 @@ public class FreeLookCameraController
         _movementSpeed = System.Math.Clamp(_movementSpeed, 0.5f, 100f);
     }
 }
-

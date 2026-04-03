@@ -1,9 +1,11 @@
 using System;
+using System.Linq;
 using ImGuiNET;
 using OpenTK.Graphics.OpenGL4;
 using Engine.Core;
 using Engine.Math;
 using Engine.Graphics;
+using Engine.Renderer;
 
 namespace Engine.Editor;
 
@@ -40,6 +42,9 @@ public class ViewportWindow
     private bool _gizmoInitialized = false;
     private bool _isDraggingGizmo = false;
     private int _selectedGizmoAxis = -1;
+    private Matrix4 _prevViewProjection;
+    private bool _hasPrevViewProjection;
+    private readonly System.Collections.Generic.Dictionary<ulong, Matrix4> _prevWorldMatrices = new System.Collections.Generic.Dictionary<ulong, Matrix4>();
     private System.Numerics.Vector2 _dragStartPosition;
     private Vector3 _dragStartMouseRay;
     private Vector3 _dragStartRayOrigin;
@@ -61,6 +66,84 @@ public class ViewportWindow
         _editor = editor;
         CreateFramebuffer();
         _gizmoRenderer = new GizmoRenderer();
+        _prevViewProjection = Matrix4.Identity;
+        _hasPrevViewProjection = false;
+    }
+
+    private const int MAX_LIGHTS = 32;
+
+    private static float Luminance(Vector3 rgb)
+    {
+        return rgb.X * 0.2126f + rgb.Y * 0.7152f + rgb.Z * 0.0722f;
+    }
+
+    private static float ComputeLightImportance(Light l, Vector3 cameraPos)
+    {
+        float lum = System.Math.Max(0.0f, Luminance(l.LightColor));
+
+        if (l.Type == LightType.Directional)
+        {
+            float shadowBonus = l.CastShadows ? 1_000_000.0f : 0.0f;
+            return shadowBonus + lum * 10_000.0f;
+        }
+
+        Vector3 d = l.WorldPosition - cameraPos;
+        float dist2 = d.X * d.X + d.Y * d.Y + d.Z * d.Z;
+        float range = System.Math.Max(0.001f, l.Range);
+        float rangeWeight = range * range / (range * range + dist2 + 1.0f);
+
+        float typeBonus = l.Type == LightType.Spot ? 1.25f : 1.0f;
+        return lum * typeBonus * rangeWeight;
+    }
+
+    private Light[] GetSceneLights(Scene scene, Vector3 cameraPos)
+    {
+        var lights = scene.FindObjectsOfType<Light>();
+        return lights
+            .Where(l => l != null && l.Enabled && l.GameObject?.Active == true)
+            .OrderByDescending(l => ComputeLightImportance(l, cameraPos))
+            .ThenBy(l => l.GameObject?.ID ?? 0UL)
+            .ToArray()!;
+    }
+
+    private void UploadLightsToDefaultShader(Shader shader, Light[] lights)
+    {
+        int count = System.Math.Min(lights.Length, MAX_LIGHTS);
+        shader.SetInt("uLightCount", count);
+
+        int shadowIndex = -1;
+        for (int i = 0; i < count; i++)
+        {
+            var l = lights[i];
+            if (l.Type == LightType.Directional && l.CastShadows)
+            {
+                shadowIndex = i;
+                break;
+            }
+        }
+        shader.SetInt("uShadowLightIndex", shadowIndex);
+
+        for (int i = 0; i < count; i++)
+        {
+            var l = lights[i];
+            shader.SetInt($"uLightTypes[{i}]", (int)l.Type);
+            shader.SetVector3($"uLightDirections[{i}]", l.WorldDirection);
+            shader.SetVector3($"uLightPositions[{i}]", l.WorldPosition);
+            shader.SetVector3($"uLightColors[{i}]", l.LightColor);
+            shader.SetFloat($"uLightRanges[{i}]", l.Range);
+            shader.SetFloat($"uSpotCosAngles[{i}]", l.SpotCosAngle);
+        }
+    }
+
+    private static DirectionalLight ToDirectionalLight(Light light)
+    {
+        return new DirectionalLight
+        {
+            Direction = light.WorldDirection,
+            Color = light.Color,
+            Intensity = light.Intensity,
+            CastShadows = light.CastShadows
+        };
     }
 
     private void CreateFramebuffer()
@@ -183,8 +266,8 @@ public class ViewportWindow
             var viewportSize = ImGui.GetContentRegionAvail();
             if (viewportSize.X > 0 && viewportSize.Y > 0)
             {
-                int newWidth = (int)viewportSize.X;
-                int newHeight = (int)viewportSize.Y;
+                int newWidth = System.Math.Max(1, (int)System.MathF.Round(viewportSize.X));
+                int newHeight = System.Math.Max(1, (int)System.MathF.Round(viewportSize.Y));
 
                 if (newWidth != _width || newHeight != _height)
                 {
@@ -215,10 +298,12 @@ public class ViewportWindow
                     GL.ClearColor(0.2f, 0.2f, 0.2f, 1.0f);
                     GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
 
-                    bool useDefaultRendering = _editor.RenderingPipeline == EditorApplication.RenderingPipelineType.Default;
-                    if (useDefaultRendering && _editor.ShadowRenderer != null && _editor.DirectionalLight != null && _editor.CurrentScene != null && _editor.ShadowSettings.Enabled && _editor.DirectionalLight.CastShadows)
+                    if (_editor.ShadowRenderer != null && _editor.CurrentScene != null && _editor.ShadowSettings.Enabled)
                     {
-                        _editor.ShadowRenderer.RenderShadowMap(_editor.DirectionalLight, _editor.Camera, _editor.CurrentScene);
+                        var sceneLights = GetSceneLights(_editor.CurrentScene, _editor.Camera.Position);
+                        var shadowLight = sceneLights.FirstOrDefault(l => l.Type == LightType.Directional && l.CastShadows);
+                        if (shadowLight != null)
+                            _editor.ShadowRenderer.RenderShadowMap(ToDirectionalLight(shadowLight), _editor.Camera, _editor.CurrentScene);
                     }
 
                     if (samples > 0 && _msaaFramebuffer > 0)
@@ -259,7 +344,19 @@ public class ViewportWindow
 
                         _editor.DefaultShader.SetMatrix4("uView", _editor.Camera.ViewMatrix);
 
-                        if (_editor.RenderingPipeline == EditorApplication.RenderingPipelineType.Default && _editor.ShadowRenderer != null && _editor.ShadowSettings.Enabled && _editor.DirectionalLight != null && _editor.DirectionalLight.CastShadows)
+                        var sceneLights = GetSceneLights(scene, _editor.Camera.Position);
+                        if (sceneLights.Length == 0)
+                        {
+                            var fallback = new Light[] { new Light { Type = LightType.Directional, Color = Vector3.One, Intensity = 1.0f } };
+                            UploadLightsToDefaultShader(_editor.DefaultShader, fallback);
+                        }
+                        else
+                        {
+                            UploadLightsToDefaultShader(_editor.DefaultShader, sceneLights);
+                        }
+
+                        bool hasDirectionalShadow = sceneLights.Any(l => l.Type == LightType.Directional && l.CastShadows);
+                        if (_editor.ShadowRenderer != null && _editor.ShadowSettings.Enabled && hasDirectionalShadow)
                         {
                             _editor.ShadowRenderer.BindShadowMap(_editor.DefaultShader);
                         }
@@ -298,6 +395,8 @@ public class ViewportWindow
                             {
                                 if (renderer.Enabled && renderer.GameObject?.Active == true)
                                 {
+                                    if (_editor.DefaultShader != null)
+                                        renderer.SetDefaultShader(_editor.DefaultShader);
                                     renderer.Render(_editor.Camera.ViewProjectionMatrix);
                                 }
                             }
@@ -316,6 +415,8 @@ public class ViewportWindow
                             {
                                 if (renderer.Enabled && renderer.GameObject?.Active == true)
                                 {
+                                    if (_editor.DefaultShader != null)
+                                        renderer.SetDefaultShader(_editor.DefaultShader);
                                     renderer.Render(_editor.Camera.ViewProjectionMatrix);
                                 }
                             }
@@ -336,6 +437,8 @@ public class ViewportWindow
                             {
                                 if (renderer.Enabled && renderer.GameObject?.Active == true)
                                 {
+                                    if (_editor.DefaultShader != null)
+                                        renderer.SetDefaultShader(_editor.DefaultShader);
                                     renderer.Render(_editor.Camera.ViewProjectionMatrix);
                                 }
                             }
@@ -356,6 +459,8 @@ public class ViewportWindow
                             {
                                 if (renderer.Enabled && renderer.GameObject?.Active == true)
                                 {
+                                    if (_editor.DefaultShader != null)
+                                        renderer.SetDefaultShader(_editor.DefaultShader);
                                     renderer.Render(_editor.Camera.ViewProjectionMatrix);
                                 }
                             }
@@ -460,53 +565,6 @@ public class ViewportWindow
                     finalTexture = currentTexture;
                 }
 
-                if (_editor.RenderingPipeline == EditorApplication.RenderingPipelineType.PathTraced && 
-                    _editor.PathTracingSettings != null && _editor.PathTracingSettings.Enabled && _editor.PathTracer != null && _editor.CurrentScene != null)
-                {
-                    _editor.PathTracer.Resize(_width, _height);
-                    _editor.PathTracer.SetTextures(_texture, _depthTexture);
-                    _editor.PathTracer.UpdateScene(_editor.CurrentScene);
-                    _editor.PathTracer.UpdateCamera(_editor.Camera);
-                    _editor.PathTracer.SetDirectionalLight(_editor.DirectionalLight);
-                    _editor.PathTracer.Apply(_texture, 0, _width, _height);
-                    finalTexture = _editor.PathTracer.Texture;
-                    
-                    if (_editor.SelectedObject != null && _gizmoRenderer != null && _gizmoInitialized)
-                    {
-                        uint gizmoFramebuffer = (uint)GL.GenFramebuffer();
-                        GL.BindFramebuffer(FramebufferTarget.Framebuffer, gizmoFramebuffer);
-                        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.ColorAttachment0, TextureTarget.Texture2D, finalTexture, 0);
-                        GL.FramebufferTexture2D(FramebufferTarget.Framebuffer, FramebufferAttachment.DepthAttachment, TextureTarget.Texture2D, _depthTexture, 0);
-                        
-                        GL.Viewport(0, 0, _width, _height);
-                        GL.DepthFunc(DepthFunction.Less);
-                        GL.Enable(EnableCap.DepthTest);
-                        GL.Enable(EnableCap.Blend);
-                        GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
-                        
-                        var transform = _editor.SelectedObject.Transform;
-                        if (transform != null)
-                        {
-                            int selectedAxis = _isDraggingGizmo ? _selectedGizmoAxis : -1;
-                            switch (_gizmoMode)
-                            {
-                                case TransformGizmoMode.Position:
-                                    _gizmoRenderer.RenderPositionGizmo(transform, _editor.Camera, _editor.Camera.ViewProjectionMatrix, selectedAxis);
-                                    break;
-                                case TransformGizmoMode.Rotation:
-                                    _gizmoRenderer.RenderRotationGizmo(transform, _editor.Camera, _editor.Camera.ViewProjectionMatrix, selectedAxis);
-                                    break;
-                                case TransformGizmoMode.Scale:
-                                    _gizmoRenderer.RenderScaleGizmo(transform, _editor.Camera, _editor.Camera.ViewProjectionMatrix, selectedAxis);
-                                    break;
-                            }
-                        }
-                        
-                        GL.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
-                        GL.DeleteFramebuffer(gizmoFramebuffer);
-                    }
-                }
-
                 if (_editor.AntiAliasingSettings != null && _editor.AntiAliasingSettings.Enabled)
                 {
                     if (_editor.AntiAliasingSettings.Mode == AntiAliasingMode.FXAA && _editor.FXAA != null)
@@ -562,6 +620,9 @@ public class ViewportWindow
 
                 HandleObjectPicking();
                 RenderOverlay();
+
+                _prevViewProjection = _editor.Camera.ViewProjectionMatrix;
+                _hasPrevViewProjection = true;
             }
         }
         ImGui.End();

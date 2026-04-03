@@ -5,6 +5,7 @@ namespace Engine.Editor;
 
 class Program
 {
+    [STAThread]
     static void Main(string[] args)
     {
         foreach (var arg in args)

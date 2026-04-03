@@ -1,90 +1,65 @@
 using System;
 using Engine.Core;
 using Engine.Math;
-using Engine.Renderer;
 
 namespace Engine.Graphics;
 
 public class Mesh : Disposable
 {
-    private readonly VertexArray _vertexArray;
-    private readonly VertexBuffer _vertexBuffer;
-    private readonly IndexBuffer? _indexBuffer;
-    private readonly int _indexCount;
+    private readonly float[] _vertexData;
+    private readonly uint[]? _indexData;
+    private readonly int _stride;
     private readonly int _vertexCount;
-    private float[]? _cachedVertexData;
-    private uint[]? _cachedIndexData;
+    private readonly int _indexCount;
+    private (Vector3 min, Vector3 max)? _bounds;
 
-    public VertexArray VertexArray => _vertexArray;
-    public VertexBuffer VertexBuffer => _vertexBuffer;
-    public IndexBuffer? IndexBuffer => _indexBuffer;
     public int IndexCount => _indexCount;
     public int VertexCount => _vertexCount;
 
-    public Mesh(float[] vertices, uint[]? indices = null, VertexLayout? layout = null)
+    public Mesh(float[] vertices, uint[]? indices = null, int stride = 8)
     {
-        var vertexLayout = layout ?? new VertexLayout().Add("Position", 3).Add("Normal", 3).Add("TexCoord", 2);
-        _vertexBuffer = new VertexBuffer(vertices, vertexLayout);
-        _vertexCount = vertices.Length / vertexLayout.Stride;
-        _cachedVertexData = (float[])vertices.Clone();
+        if (vertices == null)
+            throw new ArgumentNullException(nameof(vertices));
+        if (stride <= 0)
+            throw new ArgumentOutOfRangeException(nameof(stride));
+        if (vertices.Length == 0 || (vertices.Length % stride) != 0)
+            throw new ArgumentException("Vertex array length must be a positive multiple of stride.", nameof(vertices));
 
-        if (indices != null && indices.Length > 0)
-        {
-            _indexBuffer = new IndexBuffer(indices);
-            _indexCount = indices.Length;
-            _cachedIndexData = (uint[])indices.Clone();
-        }
-        else
-        {
-            _indexCount = 0;
-        }
+        _vertexData = (float[])vertices.Clone();
+        _indexData = indices != null && indices.Length > 0 ? (uint[])indices.Clone() : null;
+        _stride = stride;
 
-        _vertexArray = new VertexArray();
-        _vertexArray.SetVertexBuffer(_vertexBuffer);
-        if (_indexBuffer != null)
-            _vertexArray.SetIndexBuffer(_indexBuffer);
-    }
-
-    public void Draw()
-    {
-        _vertexArray.Draw();
+        _vertexCount = _vertexData.Length / _stride;
+        _indexCount = _indexData?.Length ?? 0;
     }
 
     public float[] GetVertexData()
     {
-        if (_cachedVertexData == null)
-        {
-            _cachedVertexData = _vertexBuffer.GetData();
-        }
-        return _cachedVertexData;
+        return _vertexData;
     }
     
     public uint[]? GetIndexData()
     {
-        if (_indexBuffer == null)
-            return null;
-            
-        if (_cachedIndexData == null)
-        {
-            _cachedIndexData = _indexBuffer.GetData();
-        }
-        return _cachedIndexData;
+        return _indexData;
     }
     
     public int GetVertexStride()
     {
-        return _vertexBuffer.Layout.Stride;
+        return _stride;
     }
     
     public (Vector3 min, Vector3 max) GetBoundingBox()
     {
+        if (_bounds.HasValue)
+            return _bounds.Value;
+
         float[] vertexData = GetVertexData();
-        int stride = _vertexBuffer.Layout.Stride;
+        int stride = _stride;
         
         Vector3 min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
         Vector3 max = new Vector3(float.MinValue, float.MinValue, float.MinValue);
         
-        if (_indexBuffer != null)
+        if (_indexData != null)
         {
             uint[]? indices = GetIndexData();
             if (indices != null)
@@ -115,17 +90,13 @@ public class Mesh : Disposable
             }
         }
         
-        return (min, max);
+        _bounds = (min, max);
+        return _bounds.Value;
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
-        {
-            _vertexArray.Dispose();
-            _vertexBuffer.Dispose();
-            _indexBuffer?.Dispose();
-        }
+        _bounds = null;
     }
 }
 

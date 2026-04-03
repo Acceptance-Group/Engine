@@ -17,52 +17,8 @@ public class InspectorWindow
     private string _componentSearchText = "";
     private readonly byte[] _componentSearchBuffer = new byte[256];
 
-    private class ComponentInfo
-    {
-        public required string Name { get; set; }
-        public required string Category { get; set; }
-        public required Action<GameObject> AddAction { get; set; }
-        public required Func<GameObject, bool> CanAdd { get; set; }
-    }
-
-    private readonly List<ComponentInfo> _availableComponents = new List<ComponentInfo>
-    {
-        new ComponentInfo
-        {
-            Name = "Box Collider",
-            Category = "Colliders",
-            AddAction = (go) => go.AddComponent<BoxCollider>(),
-            CanAdd = (go) => true
-        },
-        new ComponentInfo
-        {
-            Name = "Mesh Collider",
-            Category = "Colliders",
-            AddAction = (go) => go.AddComponent<MeshCollider>(),
-            CanAdd = (go) => go.GetComponent<MeshCollider>() == null
-        },
-        new ComponentInfo
-        {
-            Name = "Sphere Collider",
-            Category = "Colliders",
-            AddAction = (go) => go.AddComponent<SphereCollider>(),
-            CanAdd = (go) => true
-        },
-        new ComponentInfo
-        {
-            Name = "Mesh Renderer",
-            Category = "Graphics",
-            AddAction = (go) => go.AddComponent<MeshRenderer>(),
-            CanAdd = (go) => true
-        },
-        new ComponentInfo
-        {
-            Name = "Rigidbody",
-            Category = "Physics",
-            AddAction = (go) => go.AddComponent<Rigidbody>(),
-            CanAdd = (go) => true
-        }
-    };
+    private bool _componentTypesInitialized;
+    private readonly List<Type> _availableComponentTypes = new List<Type>();
 
     public InspectorWindow(EditorApplication editor)
     {
@@ -138,6 +94,8 @@ public class InspectorWindow
 
         if (ImGui.BeginPopup("AddComponentPopup"))
         {
+            EnsureComponentTypesInitialized();
+
             ImGui.SetNextItemWidth(-1);
             if (ImGui.InputText("##Search", _componentSearchBuffer, 256))
             {
@@ -148,47 +106,38 @@ public class InspectorWindow
 
             ImGui.Separator();
 
-            var filtered = _availableComponents
-                .Where(c => string.IsNullOrEmpty(_componentSearchText) || 
-                           c.Name.ToLowerInvariant().Contains(_componentSearchText) ||
-                           c.Category.ToLowerInvariant().Contains(_componentSearchText))
-                .OrderBy(c => c.Category)
-                .ThenBy(c => c.Name)
-                .ToList();
-
             string? currentCategory = null;
-            foreach (var component in filtered)
+            int shown = 0;
+            foreach (var type in _availableComponentTypes)
             {
-                if (currentCategory != component.Category)
+                string category = type.Namespace ?? "Components";
+                string name = type.Name;
+
+                bool matches = string.IsNullOrEmpty(_componentSearchText) ||
+                               name.ToLowerInvariant().Contains(_componentSearchText) ||
+                               category.ToLowerInvariant().Contains(_componentSearchText);
+                if (!matches)
+                    continue;
+
+                if (currentCategory != category)
                 {
                     if (currentCategory != null)
                     {
                         ImGui.Separator();
                     }
-                    currentCategory = component.Category;
-                    ImGui.TextDisabled(component.Category);
+                    currentCategory = category;
+                    ImGui.TextDisabled(category);
                 }
 
-                bool canAdd = component.CanAdd(gameObject);
-                ImGui.BeginDisabled(!canAdd);
-                
-                if (ImGui.MenuItem(component.Name))
+                if (ImGui.MenuItem(name))
                 {
-                    component.AddAction(gameObject);
-                    if (component.Name == "Mesh Renderer")
-                    {
-                        var renderer = gameObject.GetComponent<MeshRenderer>();
-                        if (renderer != null && _editor.DefaultShader != null)
-                        {
-                            renderer.SetDefaultShader(_editor.DefaultShader);
-                        }
-                    }
+                    AddComponentByType(gameObject, type);
                 }
-                
-                ImGui.EndDisabled();
+
+                shown++;
             }
 
-            if (filtered.Count == 0)
+            if (shown == 0)
             {
                 ImGui.TextDisabled("No components found");
             }
@@ -316,31 +265,85 @@ public class InspectorWindow
             if (RenderValue(field.Name, field.FieldType, value, v => field.SetValue(component, v)))
                 continue;
         }
+    }
 
-        foreach (var prop in type.GetProperties(flags))
+    private void EnsureComponentTypesInitialized()
+    {
+        if (_componentTypesInitialized)
+            return;
+
+        _componentTypesInitialized = true;
+        _availableComponentTypes.Clear();
+
+        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
         {
-            if (!prop.CanRead || !prop.CanWrite)
-                continue;
-
-            if (prop.Name == nameof(Component.GameObject) || prop.Name == nameof(Component.Transform) || prop.Name == nameof(Component.Enabled))
-                continue;
-
-            var indexParams = prop.GetIndexParameters();
-            if (indexParams.Length > 0)
-                continue;
-
-            object? value;
+            Type[] types;
             try
             {
-                value = prop.GetValue(component);
+                types = asm.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                types = ex.Types.Where(t => t != null).ToArray()!;
             }
             catch
             {
                 continue;
             }
 
-            if (RenderValue(prop.Name, prop.PropertyType, value, v => prop.SetValue(component, v)))
-                continue;
+            foreach (var t in types)
+            {
+                if (t == null)
+                    continue;
+                if (t.IsAbstract)
+                    continue;
+                if (!typeof(Component).IsAssignableFrom(t))
+                    continue;
+                if (t == typeof(Transform))
+                    continue;
+                if (t.GetConstructor(Type.EmptyTypes) == null)
+                    continue;
+
+                _availableComponentTypes.Add(t);
+            }
+        }
+
+        _availableComponentTypes.Sort(static (a, b) =>
+        {
+            int cat = string.Compare(a.Namespace, b.Namespace, StringComparison.OrdinalIgnoreCase);
+            if (cat != 0)
+                return cat;
+            return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    private void AddComponentByType(GameObject gameObject, Type type)
+    {
+        object? obj;
+        try
+        {
+            obj = Activator.CreateInstance(type);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (obj is not Component component)
+            return;
+
+        try
+        {
+            gameObject.AddComponent(component);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (component is MeshRenderer renderer && _editor.DefaultShader != null)
+        {
+            renderer.SetDefaultShader(_editor.DefaultShader);
         }
     }
 

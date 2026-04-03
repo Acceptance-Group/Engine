@@ -2,11 +2,13 @@ using ImGuiNET;
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Text;
 using OpenTK.Graphics.OpenGL4;
 using OpenTK.Mathematics;
 using OpenTK.Windowing.Common;
 using OpenTK.Windowing.Desktop;
 using OpenTK.Windowing.GraphicsLibraryFramework;
+
 using System.Diagnostics;
 using ErrorCode = OpenTK.Graphics.OpenGL4.ErrorCode;
 using System.IO;
@@ -45,6 +47,16 @@ namespace Engine.Editor
         private int GLVersion;
         private bool CompatibilityProfile;
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr GetClipboardTextCallback(IntPtr userData);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void SetClipboardTextCallback(IntPtr userData, IntPtr text);
+
+        private static readonly GetClipboardTextCallback _getClipboardTextCallback = GetClipboardText;
+        private static readonly SetClipboardTextCallback _setClipboardTextCallback = SetClipboardText;
+        private static IntPtr _clipboardTextPtr = IntPtr.Zero;
+
         public ImGuiController(int width, int height)
         {
             _windowWidth = width;
@@ -65,6 +77,8 @@ namespace Engine.Editor
             IntPtr context = ImGui.CreateContext();
             ImGui.SetCurrentContext(context);
             var io = ImGui.GetIO();
+
+            SetupClipboard(io);
 
             string fontPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Fonts", "arial.ttf");
             if (File.Exists(fontPath))
@@ -165,6 +179,151 @@ namespace Engine.Editor
 
             ImGui.NewFrame();
             _frameBegun = true;
+        }
+
+        private static void SetupClipboard(ImGuiIOPtr io)
+        {
+            try
+            {
+                io.SetClipboardTextFn = Marshal.GetFunctionPointerForDelegate(_setClipboardTextCallback);
+                io.GetClipboardTextFn = Marshal.GetFunctionPointerForDelegate(_getClipboardTextCallback);
+                io.ClipboardUserData = IntPtr.Zero;
+            }
+            catch
+            {
+            }
+        }
+
+        private static IntPtr GetClipboardText(IntPtr userData)
+        {
+            try
+            {
+                string text = Win32Clipboard.GetText() ?? string.Empty;
+
+                if (_clipboardTextPtr != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(_clipboardTextPtr);
+                    _clipboardTextPtr = IntPtr.Zero;
+                }
+
+                byte[] bytes = Encoding.UTF8.GetBytes(text + "\0");
+                _clipboardTextPtr = Marshal.AllocHGlobal(bytes.Length);
+                Marshal.Copy(bytes, 0, _clipboardTextPtr, bytes.Length);
+                return _clipboardTextPtr;
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
+        }
+
+        private static void SetClipboardText(IntPtr userData, IntPtr text)
+        {
+            try
+            {
+                if (text == IntPtr.Zero)
+                    return;
+                string s = Marshal.PtrToStringUTF8(text) ?? string.Empty;
+                Win32Clipboard.SetText(s);
+            }
+            catch
+            {
+            }
+        }
+
+        private static class Win32Clipboard
+        {
+            private const uint CF_UNICODETEXT = 13;
+            private const uint GMEM_MOVEABLE = 0x0002;
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool CloseClipboard();
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool EmptyClipboard();
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern IntPtr GetClipboardData(uint uFormat);
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern IntPtr GlobalLock(IntPtr hMem);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool GlobalUnlock(IntPtr hMem);
+
+            public static string? GetText()
+            {
+                if (!OpenClipboard(IntPtr.Zero))
+                    return null;
+                try
+                {
+                    IntPtr handle = GetClipboardData(CF_UNICODETEXT);
+                    if (handle == IntPtr.Zero)
+                        return null;
+
+                    IntPtr ptr = GlobalLock(handle);
+                    if (ptr == IntPtr.Zero)
+                        return null;
+
+                    try
+                    {
+                        return Marshal.PtrToStringUni(ptr);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(handle);
+                    }
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
+            }
+
+            public static void SetText(string text)
+            {
+                if (!OpenClipboard(IntPtr.Zero))
+                    return;
+
+                try
+                {
+                    EmptyClipboard();
+
+                    int bytes = (text.Length + 1) * 2;
+                    IntPtr hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes);
+                    if (hGlobal == IntPtr.Zero)
+                        return;
+
+                    IntPtr ptr = GlobalLock(hGlobal);
+                    if (ptr == IntPtr.Zero)
+                        return;
+
+                    try
+                    {
+                        Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length);
+                        Marshal.WriteInt16(ptr, text.Length * 2, 0);
+                    }
+                    finally
+                    {
+                        GlobalUnlock(hGlobal);
+                    }
+
+                    SetClipboardData(CF_UNICODETEXT, hGlobal);
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
+            }
         }
 
         public void WindowResized(int width, int height)
@@ -400,6 +559,8 @@ void main()
                     continue;
                 }
                 ImGuiKey imguiKey = TranslateKey(key);
+                if (imguiKey == ImGuiKey.None)
+                    continue;
                 bool isDown = KeyboardState.IsKeyDown(key);
 
                 if (!_previousKeyStates.TryGetValue(imguiKey, out bool previousState) || previousState != isDown)
@@ -415,10 +576,36 @@ void main()
             }
             PressedChars.Clear();
 
-            io.KeyCtrl = KeyboardState.IsKeyDown(Keys.LeftControl) || KeyboardState.IsKeyDown(Keys.RightControl);
-            io.KeyAlt = KeyboardState.IsKeyDown(Keys.LeftAlt) || KeyboardState.IsKeyDown(Keys.RightAlt);
-            io.KeyShift = KeyboardState.IsKeyDown(Keys.LeftShift) || KeyboardState.IsKeyDown(Keys.RightShift);
-            io.KeySuper = KeyboardState.IsKeyDown(Keys.LeftSuper) || KeyboardState.IsKeyDown(Keys.RightSuper);
+            bool ctrl = KeyboardState.IsKeyDown(Keys.LeftControl) || KeyboardState.IsKeyDown(Keys.RightControl);
+            bool alt = KeyboardState.IsKeyDown(Keys.LeftAlt) || KeyboardState.IsKeyDown(Keys.RightAlt);
+            bool shift = KeyboardState.IsKeyDown(Keys.LeftShift) || KeyboardState.IsKeyDown(Keys.RightShift);
+            bool super = KeyboardState.IsKeyDown(Keys.LeftSuper) || KeyboardState.IsKeyDown(Keys.RightSuper);
+
+            if (!_previousKeyStates.TryGetValue(ImGuiKey.ModCtrl, out bool prevCtrl) || prevCtrl != ctrl)
+            {
+                io.AddKeyEvent(ImGuiKey.ModCtrl, ctrl);
+                _previousKeyStates[ImGuiKey.ModCtrl] = ctrl;
+            }
+            if (!_previousKeyStates.TryGetValue(ImGuiKey.ModAlt, out bool prevAlt) || prevAlt != alt)
+            {
+                io.AddKeyEvent(ImGuiKey.ModAlt, alt);
+                _previousKeyStates[ImGuiKey.ModAlt] = alt;
+            }
+            if (!_previousKeyStates.TryGetValue(ImGuiKey.ModShift, out bool prevShift) || prevShift != shift)
+            {
+                io.AddKeyEvent(ImGuiKey.ModShift, shift);
+                _previousKeyStates[ImGuiKey.ModShift] = shift;
+            }
+            if (!_previousKeyStates.TryGetValue(ImGuiKey.ModSuper, out bool prevSuper) || prevSuper != super)
+            {
+                io.AddKeyEvent(ImGuiKey.ModSuper, super);
+                _previousKeyStates[ImGuiKey.ModSuper] = super;
+            }
+
+            io.KeyCtrl = ctrl;
+            io.KeyAlt = alt;
+            io.KeyShift = shift;
+            io.KeySuper = super;
         }
 
         internal void PressChar(char keyChar)

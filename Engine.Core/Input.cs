@@ -1,9 +1,6 @@
 using System;
 using System.Collections.Generic;
-using OpenTK.Mathematics;
-using OpenTK.Windowing.Common;
-using OpenTK.Windowing.Desktop;
-using OpenTK.Windowing.GraphicsLibraryFramework;
+using Engine.Math;
 
 namespace Engine.Core;
 
@@ -55,9 +52,6 @@ public static class Input
     private static readonly bool[] _mouseButtonsDownBuffer = new bool[MouseButtonCount];
     private static readonly bool[] _mouseButtonsUpBuffer = new bool[MouseButtonCount];
 
-    private static readonly Dictionary<Keys, KeyCode> _keyLookup = BuildKeyLookup();
-
-    private static NativeWindow? _window;
     private static bool _initialized;
     private static bool _suppressNextMouseDelta;
 
@@ -67,6 +61,9 @@ public static class Input
     private static float _scrollDelta;
     private static float _pendingScrollDelta;
 
+    private static readonly List<char> _textInput = new();
+    private static readonly List<char> _textInputBuffer = new();
+
     public static bool IsInitialized => _initialized;
 
     public static Vector2 MousePosition
@@ -75,6 +72,15 @@ public static class Input
         {
             EnsureInitialized();
             return _mousePosition;
+        }
+    }
+
+    public static IReadOnlyList<char> TextInput
+    {
+        get
+        {
+            EnsureInitialized();
+            return _textInput;
         }
     }
 
@@ -96,29 +102,12 @@ public static class Input
         }
     }
 
-    public static void Initialize(NativeWindow window)
+    public static void Initialize()
     {
-        ArgumentNullException.ThrowIfNull(window);
-
         if (_initialized)
-        {
-            if (!ReferenceEquals(_window, window))
-                throw new InvalidOperationException("Input has already been initialized with a different window.");
             return;
-        }
 
-        _window = window;
-        _window.KeyDown += OnKeyDown;
-        _window.KeyUp += OnKeyUp;
-        _window.MouseDown += OnMouseDown;
-        _window.MouseUp += OnMouseUp;
-        _window.MouseMove += OnMouseMove;
-        _window.MouseWheel += OnMouseWheel;
-        _window.FocusedChanged += OnFocusChanged;
-
-        var startPos = _window.MousePosition;
-        _mousePosition = new Vector2((float)startPos.X, (float)startPos.Y);
-
+        ResetState();
         _initialized = true;
     }
 
@@ -149,6 +138,24 @@ public static class Input
 
         _scrollDelta = _pendingScrollDelta;
         _pendingScrollDelta = 0f;
+
+        _textInput.Clear();
+        if (_textInputBuffer.Count != 0)
+        {
+            _textInput.AddRange(_textInputBuffer);
+            _textInputBuffer.Clear();
+        }
+    }
+
+    public static void SubmitTextInput(char c)
+    {
+        if (!_initialized)
+            return;
+
+        if (c == '\0')
+            return;
+
+        _textInputBuffer.Add(c);
     }
 
     public static bool GetKey(KeyCode key)
@@ -196,60 +203,56 @@ public static class Input
             _suppressNextMouseDelta = true;
     }
 
-    private static void OnKeyDown(KeyboardKeyEventArgs e)
-    {
-        if (!_initialized || !_keyLookup.TryGetValue(e.Key, out KeyCode keyCode))
-            return;
-
-        if (_heldKeys.Add(keyCode))
-            _keysDownBuffer.Add(keyCode);
-    }
-
-    private static void OnKeyUp(KeyboardKeyEventArgs e)
-    {
-        if (!_initialized || !_keyLookup.TryGetValue(e.Key, out KeyCode keyCode))
-            return;
-
-        if (_heldKeys.Remove(keyCode))
-            _keysUpBuffer.Add(keyCode);
-    }
-
-    private static void OnMouseDown(MouseButtonEventArgs e)
+    public static void SubmitKeyDown(KeyCode key)
     {
         if (!_initialized)
             return;
 
-        int buttonIndex = (int)e.Button;
-        if (!IsValidMouseButton(buttonIndex))
-            return;
-
-        if (!_mouseButtons[buttonIndex])
-            _mouseButtonsDownBuffer[buttonIndex] = true;
-
-        _mouseButtons[buttonIndex] = true;
+        if (_heldKeys.Add(key))
+            _keysDownBuffer.Add(key);
     }
 
-    private static void OnMouseUp(MouseButtonEventArgs e)
+    public static void SubmitKeyUp(KeyCode key)
     {
         if (!_initialized)
             return;
 
-        int buttonIndex = (int)e.Button;
-        if (!IsValidMouseButton(buttonIndex))
-            return;
-
-        if (_mouseButtons[buttonIndex])
-            _mouseButtonsUpBuffer[buttonIndex] = true;
-
-        _mouseButtons[buttonIndex] = false;
+        if (_heldKeys.Remove(key))
+            _keysUpBuffer.Add(key);
     }
 
-    private static void OnMouseMove(MouseMoveEventArgs e)
+    public static void SubmitMouseDown(int button)
     {
         if (!_initialized)
             return;
 
-        Vector2 current = new((float)e.X, (float)e.Y);
+        if (!IsValidMouseButton(button))
+            return;
+
+        if (!_mouseButtons[button])
+            _mouseButtonsDownBuffer[button] = true;
+
+        _mouseButtons[button] = true;
+    }
+
+    public static void SubmitMouseUp(int button)
+    {
+        if (!_initialized)
+            return;
+
+        if (!IsValidMouseButton(button))
+            return;
+
+        if (_mouseButtons[button])
+            _mouseButtonsUpBuffer[button] = true;
+
+        _mouseButtons[button] = false;
+    }
+
+    public static void SubmitMouseMove(Vector2 absolutePosition, Vector2 rawDelta)
+    {
+        if (!_initialized)
+            return;
 
         if (_suppressNextMouseDelta)
         {
@@ -257,27 +260,26 @@ public static class Input
         }
         else
         {
-            Vector2 rawDelta = new((float)e.DeltaX, (float)e.DeltaY);
             if (rawDelta.X != 0f || rawDelta.Y != 0f)
             {
                 _pendingMouseDelta += new Vector2(rawDelta.X, -rawDelta.Y);
             }
         }
 
-        _mousePosition = current;
+        _mousePosition = absolutePosition;
     }
 
-    private static void OnMouseWheel(MouseWheelEventArgs e)
+    public static void SubmitMouseWheel(float offsetY)
     {
         if (!_initialized)
             return;
 
-        _pendingScrollDelta += (float)e.OffsetY;
+        _pendingScrollDelta += offsetY;
     }
 
-    private static void OnFocusChanged(FocusedChangedEventArgs args)
+    public static void SubmitFocusChanged(bool isFocused)
     {
-        if (!args.IsFocused)
+        if (!isFocused)
             ResetState();
     }
 
@@ -300,6 +302,9 @@ public static class Input
         _scrollDelta = 0f;
         _pendingScrollDelta = 0f;
         _suppressNextMouseDelta = true;
+
+        _textInput.Clear();
+        _textInputBuffer.Clear();
     }
 
     private static bool IsValidMouseButton(int button) =>
@@ -311,82 +316,5 @@ public static class Input
             throw new InvalidOperationException("Input.Initialize must be called before accessing input state.");
     }
 
-    private static Dictionary<Keys, KeyCode> BuildKeyLookup()
-    {
-        return new Dictionary<Keys, KeyCode>
-        {
-            [Keys.A] = KeyCode.A,
-            [Keys.B] = KeyCode.B,
-            [Keys.C] = KeyCode.C,
-            [Keys.D] = KeyCode.D,
-            [Keys.E] = KeyCode.E,
-            [Keys.F] = KeyCode.F,
-            [Keys.G] = KeyCode.G,
-            [Keys.H] = KeyCode.H,
-            [Keys.I] = KeyCode.I,
-            [Keys.J] = KeyCode.J,
-            [Keys.K] = KeyCode.K,
-            [Keys.L] = KeyCode.L,
-            [Keys.M] = KeyCode.M,
-            [Keys.N] = KeyCode.N,
-            [Keys.O] = KeyCode.O,
-            [Keys.P] = KeyCode.P,
-            [Keys.Q] = KeyCode.Q,
-            [Keys.R] = KeyCode.R,
-            [Keys.S] = KeyCode.S,
-            [Keys.T] = KeyCode.T,
-            [Keys.U] = KeyCode.U,
-            [Keys.V] = KeyCode.V,
-            [Keys.W] = KeyCode.W,
-            [Keys.X] = KeyCode.X,
-            [Keys.Y] = KeyCode.Y,
-            [Keys.Z] = KeyCode.Z,
-            [Keys.D0] = KeyCode.Alpha0,
-            [Keys.D1] = KeyCode.Alpha1,
-            [Keys.D2] = KeyCode.Alpha2,
-            [Keys.D3] = KeyCode.Alpha3,
-            [Keys.D4] = KeyCode.Alpha4,
-            [Keys.D5] = KeyCode.Alpha5,
-            [Keys.D6] = KeyCode.Alpha6,
-            [Keys.D7] = KeyCode.Alpha7,
-            [Keys.D8] = KeyCode.Alpha8,
-            [Keys.D9] = KeyCode.Alpha9,
-            [Keys.F1] = KeyCode.F1,
-            [Keys.F2] = KeyCode.F2,
-            [Keys.F3] = KeyCode.F3,
-            [Keys.F4] = KeyCode.F4,
-            [Keys.F5] = KeyCode.F5,
-            [Keys.F6] = KeyCode.F6,
-            [Keys.F7] = KeyCode.F7,
-            [Keys.F8] = KeyCode.F8,
-            [Keys.F9] = KeyCode.F9,
-            [Keys.F10] = KeyCode.F10,
-            [Keys.F11] = KeyCode.F11,
-            [Keys.F12] = KeyCode.F12,
-            [Keys.Escape] = KeyCode.Escape,
-            [Keys.Space] = KeyCode.Space,
-            [Keys.Tab] = KeyCode.Tab,
-            [Keys.Enter] = KeyCode.Enter,
-            [Keys.Backspace] = KeyCode.Backspace,
-            [Keys.LeftShift] = KeyCode.LeftShift,
-            [Keys.RightShift] = KeyCode.RightShift,
-            [Keys.LeftControl] = KeyCode.LeftControl,
-            [Keys.RightControl] = KeyCode.RightControl,
-            [Keys.LeftAlt] = KeyCode.LeftAlt,
-            [Keys.RightAlt] = KeyCode.RightAlt,
-            [Keys.LeftSuper] = KeyCode.LeftSuper,
-            [Keys.RightSuper] = KeyCode.RightSuper,
-            [Keys.CapsLock] = KeyCode.CapsLock,
-            [Keys.Up] = KeyCode.UpArrow,
-            [Keys.Down] = KeyCode.DownArrow,
-            [Keys.Left] = KeyCode.LeftArrow,
-            [Keys.Right] = KeyCode.RightArrow,
-            [Keys.PageUp] = KeyCode.PageUp,
-            [Keys.PageDown] = KeyCode.PageDown,
-            [Keys.Home] = KeyCode.Home,
-            [Keys.End] = KeyCode.End,
-            [Keys.Insert] = KeyCode.Insert,
-            [Keys.Delete] = KeyCode.Delete
-        };
-    }
+
 }

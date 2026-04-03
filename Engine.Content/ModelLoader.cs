@@ -13,7 +13,7 @@ public static class ModelLoader
     public static Engine.Graphics.Mesh? LoadMesh(string filePath)
     {
         using var context = new AssimpContext();
-        var scene = context.ImportFile(filePath, PostProcessSteps.Triangulate | PostProcessSteps.FlipUVs | PostProcessSteps.GenerateNormals);
+        var scene = context.ImportFile(filePath, PostProcessSteps.Triangulate | PostProcessSteps.FlipUVs | PostProcessSteps.GenerateNormals | PostProcessSteps.CalculateTangentSpace);
 
         if (scene == null || !scene.HasMeshes)
             return null;
@@ -59,6 +59,30 @@ public static class ModelLoader
                     allVertices.Add(0);
                     allVertices.Add(0);
                 }
+
+                if (mesh.HasTangentBasis)
+                {
+                    var t = mesh.Tangents[i];
+                    var b = mesh.BiTangents[i];
+                    var n = mesh.HasNormals ? mesh.Normals[i] : new Vector3D(0, 1, 0);
+
+                    Vector3 nn = new Vector3(n.X, n.Y, n.Z).Normalized();
+                    Vector3 tt = new Vector3(t.X, t.Y, t.Z).Normalized();
+                    Vector3 bb = new Vector3(b.X, b.Y, b.Z).Normalized();
+
+                    float w = Vector3.Dot(Vector3.Cross(nn, tt), bb) < 0.0f ? -1.0f : 1.0f;
+                    allVertices.Add(tt.X);
+                    allVertices.Add(tt.Y);
+                    allVertices.Add(tt.Z);
+                    allVertices.Add(w);
+                }
+                else
+                {
+                    allVertices.Add(1);
+                    allVertices.Add(0);
+                    allVertices.Add(0);
+                    allVertices.Add(1);
+                }
             }
 
             if (mesh.HasFaces)
@@ -80,12 +104,7 @@ public static class ModelLoader
         if (allVertices.Count == 0)
             return null;
 
-        var layout = new Engine.Renderer.VertexLayout()
-            .Add("Position", 3)
-            .Add("Normal", 3)
-            .Add("TexCoord", 2);
-
-        return new Engine.Graphics.Mesh(allVertices.ToArray(), allIndices.ToArray(), layout);
+        return new Engine.Graphics.Mesh(allVertices.ToArray(), allIndices.ToArray(), stride: 12);
     }
 }
 

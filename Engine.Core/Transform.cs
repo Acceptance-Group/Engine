@@ -13,6 +13,7 @@ public class Transform : Component
     private readonly List<Transform> _children = new List<Transform>();
     private Matrix4? _localMatrix;
     private Matrix4? _worldMatrix;
+    private Quaternion? _worldRotation;
     private bool _dirty = true;
 
     public Vector3 Position
@@ -75,6 +76,25 @@ public class Transform : Component
     public Vector3 Right => (Rotation * Vector3.Right).Normalized();
     public Vector3 Up => (Rotation * Vector3.Up).Normalized();
 
+    public Quaternion WorldRotation
+    {
+        get
+        {
+            if (_worldRotation == null || _dirty)
+            {
+                if (_parent != null)
+                    _worldRotation = (_parent.WorldRotation * Rotation).Normalized();
+                else
+                    _worldRotation = Rotation;
+            }
+            return _worldRotation.Value;
+        }
+    }
+
+    public Vector3 WorldForward => (WorldRotation * Vector3.Forward).Normalized();
+    public Vector3 WorldRight => (WorldRotation * Vector3.Right).Normalized();
+    public Vector3 WorldUp => (WorldRotation * Vector3.Up).Normalized();
+
     public Matrix4 LocalMatrix
     {
         get
@@ -118,6 +138,7 @@ public class Transform : Component
         _dirty = true;
         _localMatrix = null;
         _worldMatrix = null;
+        _worldRotation = null;
         foreach (var child in _children)
             child.MarkDirty();
     }

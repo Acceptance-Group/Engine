@@ -191,6 +191,22 @@ public struct Matrix4 : IEquatable<Matrix4>
         );
     }
 
+    public static Matrix4 CreatePerspectiveFieldOfViewReversedZ(float fov, float aspectRatio, float nearPlane, float farPlane)
+    {
+        float f = 1.0f / MathF.Tan(fov * 0.5f);
+        float range = farPlane - nearPlane;
+
+        float a = nearPlane / range;
+        float b = (nearPlane * farPlane) / range;
+
+        return new Matrix4(
+            f / aspectRatio, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, a, b,
+            0, 0, -1, 0
+        );
+    }
+
     public static Matrix4 CreateOrthographic(float width, float height, float nearPlane, float farPlane)
     {
         float range = farPlane - nearPlane;
@@ -198,6 +214,17 @@ public struct Matrix4 : IEquatable<Matrix4>
             2.0f / width, 0, 0, 0,
             0, 2.0f / height, 0, 0,
             0, 0, -2.0f / range, -(farPlane + nearPlane) / range,
+            0, 0, 0, 1
+        );
+    }
+
+    public static Matrix4 CreateOrthographicReversedZ(float width, float height, float nearPlane, float farPlane)
+    {
+        float range = farPlane - nearPlane;
+        return new Matrix4(
+            2.0f / width, 0, 0, 0,
+            0, 2.0f / height, 0, 0,
+            0, 0, 1.0f / range, farPlane / range,
             0, 0, 0, 1
         );
     }

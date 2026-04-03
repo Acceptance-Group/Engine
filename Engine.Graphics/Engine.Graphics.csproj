@@ -8,14 +8,35 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="OpenTK" Version="4.8.2" />
     <PackageReference Include="System.Drawing.Common" Version="8.0.6" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="**\*.cs" />
+    <Compile Include="AntiAliasingSettings.cs" />
+    <Compile Include="GlobalIlluminationSettings.cs" />
+    <Compile Include="Camera.cs" />
+    <Compile Include="DirectionalLight.cs" />
+    <Compile Include="Light.cs" />
+    <Compile Include="Material.cs" />
+    <Compile Include="MaterialData.cs" />
+    <Compile Include="MaterialRegistry.cs" />
+    <Compile Include="Mesh.cs" />
+    <Compile Include="MeshRenderer.cs" />
+    <Compile Include="PostProcessingSettings.cs" />
+    <Compile Include="Primitives.cs" />
+    <Compile Include="RayTracingSettings.cs" />
+    <Compile Include="Rendering\VulkanViewportRenderer.cs" />
+    <Compile Include="Rendering\MaterialPreviewRenderer.cs" />
+    <Compile Include="ShadowSettings.cs" />
+    <Compile Include="TextureFileLoader.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Engine.Math\Engine.Math.csproj" />
     <ProjectReference Include="..\Engine.Core\Engine.Core.csproj" />
-    <ProjectReference Include="..\Engine.Renderer\Engine.Renderer.csproj" />
+    <ProjectReference Include="..\Engine.RHI\Engine.RHI.csproj" />
+    <ProjectReference Include="..\Engine.RHI.Vulkan\Engine.RHI.Vulkan.csproj" />
   </ItemGroup>
 
 </Project>

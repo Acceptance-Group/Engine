@@ -187,6 +187,23 @@ public class MaterialEditorWindow
         ImGui.Button("Export Material");
         ImGui.EndDisabled();
 
+        ImGui.SameLine();
+        if (ImGui.Button("Copy Hash"))
+        {
+            try
+            {
+                MaterialData? materialData = EvaluateMaterial();
+                if (materialData != null)
+                {
+                    string hash = MaterialRegistry.Register(materialData);
+                    ImGui.SetClipboardText(hash);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         ImGui.Separator();
     }
 

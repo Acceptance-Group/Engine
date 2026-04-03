@@ -15,12 +15,13 @@ using Engine.Math;
 using Engine.Physics;
 using Engine.Renderer;
 
-namespace Engine.Editor;
+namespace EngineLegacySrc.Editor;
 
 public class EditorApplication : IDisposable
 {
     private GameWindow? _window;
     private ImGuiController? _imguiController;
+    private OpenTkInputAdapter? _inputAdapter;
     private Scene? _currentScene;
     private Camera _camera;
     private FreeLookCameraController? _cameraController;
@@ -48,17 +49,12 @@ public class EditorApplication : IDisposable
     private Bloom? _bloom;
     private Vignette? _vignette;
     private SSAO? _ssao;
-    private PathTracingSettings _pathTracingSettings;
-    private PathTracer? _pathTracer;
     private bool _showPhysicsDebug = false;
     private bool _isPhysicsSimulating = false;
     private bool _isRunning = false;
     private bool _vSyncEnabled = true;
     private enum PlayMode { Stopped, Playing, Paused }
     private PlayMode _playMode = PlayMode.Stopped;
-
-    public enum RenderingPipelineType { Default, PathTraced }
-    private RenderingPipelineType _renderingPipeline = RenderingPipelineType.Default;
     private Dictionary<GameObject, (Engine.Math.Vector3 position, Engine.Math.Quaternion rotation)> _originalTransforms = new Dictionary<GameObject, (Engine.Math.Vector3, Engine.Math.Quaternion)>();
 
     public EditorApplication()
@@ -91,7 +87,6 @@ public class EditorApplication : IDisposable
         _directionalLight = new DirectionalLight();
         _antiAliasingSettings = new AntiAliasingSettings();
         _postProcessingSettings = new PostProcessingSettings();
-        _pathTracingSettings = new PathTracingSettings();
 
         _camera = new Camera
         {
@@ -122,7 +117,8 @@ public class EditorApplication : IDisposable
         }
         _isRunning = true;
 
-        Input.Initialize(_window);
+        Input.Initialize();
+        _inputAdapter = new OpenTkInputAdapter(_window);
 
         CreateDefaultShader();
         CreateDefaultScene();
@@ -148,7 +144,6 @@ public class EditorApplication : IDisposable
         _bloom = new Bloom(1920, 1080, _postProcessingSettings);
         _vignette = new Vignette(1920, 1080, _postProcessingSettings);
         _ssao = new SSAO(1920, 1080, _postProcessingSettings);
-        _pathTracer = new PathTracer(1920, 1080, _pathTracingSettings);
 
         GL.GetInteger(GetPName.NumExtensions, out int count);
 
@@ -208,6 +203,7 @@ void main()
 
         string fragmentShader = @"
 #version 330 core
+#define MAX_LIGHTS 32
 out vec4 FragColor;
 
 in vec3 FragPos;
@@ -229,6 +225,14 @@ uniform float uMetallic;
 uniform float uSpecular;
 uniform float uRoughness;
 uniform vec4 uEmission;
+uniform int uLightCount;
+uniform int uLightTypes[MAX_LIGHTS];
+uniform vec3 uLightDirections[MAX_LIGHTS];
+uniform vec3 uLightPositions[MAX_LIGHTS];
+uniform vec3 uLightColors[MAX_LIGHTS];
+uniform float uLightRanges[MAX_LIGHTS];
+uniform float uSpotCosAngles[MAX_LIGHTS];
+uniform int uShadowLightIndex;
 uniform sampler2D uShadowMap;
 uniform sampler2D uShadowMap0;
 uniform sampler2D uShadowMap1;
@@ -626,12 +630,10 @@ float CalculateShadowCascaded(vec3 normal, vec3 lightDir)
     return shadow;
 }
 
-float ShadowCalculation(vec3 normal)
+float ShadowCalculation(vec3 normal, vec3 lightDir)
 {
     if (!uUseShadows)
         return 1.0;
-    
-    vec3 lightDir = normalize(vec3(1.0, 1.0, 1.0));
     
     float shadow = 1.0;
     if (!uUseCascadedShadows)
@@ -655,7 +657,6 @@ void main()
         color = texture(uTexture, transformedUV) * uColor;
     }
     
-    vec3 lightDir = normalize(vec3(1.0, 1.0, 1.0));
     vec3 viewDir = normalize(-FragPos);
     vec3 normal = normalize(Normal);
     
@@ -663,26 +664,62 @@ void main()
     vec3 metallic = color.rgb * uMetallic;
     vec3 emission = uEmission.rgb;
     
-    float NdotL = max(dot(normal, lightDir), 0.0);
-    
     vec3 ambient = albedo * 0.2;
     vec3 direct = vec3(0.0);
-    
-    if (NdotL > 0.0)
+
+    int count = min(uLightCount, MAX_LIGHTS);
+    for (int i = 0; i < count; i++)
     {
-        float diff = NdotL;
-        
+        int lt = uLightTypes[i];
+        vec3 radiance = uLightColors[i];
+        if (length(radiance) < 0.001)
+            continue;
+
+        vec3 lightDir;
+        float shadow = 1.0;
+
+        if (lt == 0)
+        {
+            lightDir = normalize(-uLightDirections[i]);
+
+            if (uUseShadows && i == uShadowLightIndex)
+            {
+                shadow = ShadowCalculation(normal, lightDir);
+            }
+        }
+        else
+        {
+            vec3 toLight = uLightPositions[i] - FragPos;
+            float dist = length(toLight);
+            if (dist < 0.0001)
+                continue;
+
+            if (dist > max(uLightRanges[i], 0.001))
+                continue;
+
+            lightDir = toLight / dist;
+
+            float attenuation = 1.0 / (1.0 + dist * dist);
+            radiance *= attenuation;
+
+            if (lt == 2)
+            {
+                float cosTheta = dot(normalize(uLightDirections[i]), normalize(FragPos - uLightPositions[i]));
+                float spot = smoothstep(uSpotCosAngles[i], min(1.0, uSpotCosAngles[i] + 0.05), cosTheta);
+                radiance *= spot;
+            }
+        }
+
+        float NdotL = max(dot(normal, lightDir), 0.0);
+        if (NdotL <= 0.0)
+            continue;
+
         vec3 reflectDir = reflect(-lightDir, normal);
         float spec = pow(max(dot(viewDir, reflectDir), 0.0), (1.0 - uRoughness) * 128.0 + 8.0);
         spec *= uSpecular;
-        
-        float shadow = 1.0;
-        if (uUseShadows)
-        {
-            shadow = ShadowCalculation(normal);
-        }
-        
-        direct = (albedo * diff + metallic * spec * uSpecular) * shadow;
+
+        vec3 contrib = (albedo * NdotL + metallic * spec * uSpecular) * shadow;
+        direct += contrib * radiance;
     }
     
     color.rgb = ambient + direct + emission;
@@ -693,6 +730,8 @@ void main()
         _defaultShader.SetVector2("uUVScale", Engine.Math.Vector2.One);
         _defaultShader.SetVector2("uUVOffset", Engine.Math.Vector2.Zero);
         _defaultShader.SetVector4("uEmission", Engine.Math.Vector4.Zero);
+        _defaultShader.SetInt("uLightCount", 0);
+        _defaultShader.SetInt("uShadowLightIndex", -1);
     }
 
     private void CreateDefaultScene()
@@ -709,6 +748,8 @@ void main()
         }
 
         CreateGround();
+        CreateDefaultLight();
+        CreateTestRoom();
 
         for (int i = 0; i < 4; i++)
         {
@@ -758,6 +799,89 @@ void main()
             var heavyCollider = heavyCube.AddComponent<BoxCollider>();
             heavyCollider.Size = new Engine.Math.Vector3(1.2f, 1.2f, 1.2f);
         }
+    }
+
+    private void CreateDefaultLight()
+    {
+        if (_currentScene == null)
+            return;
+
+        var go = _currentScene.CreateGameObject("Directional Light");
+        go.Transform.Position = new Engine.Math.Vector3(6.0f, 10.0f, 6.0f);
+        go.Transform.LookAt(Engine.Math.Vector3.Zero, Engine.Math.Vector3.Up);
+
+        var light = go.AddComponent<Engine.Graphics.Light>();
+        light.Type = Engine.Graphics.LightType.Directional;
+        light.Color = Engine.Math.Vector3.One;
+        light.Intensity = 1.0f;
+        light.CastShadows = true;
+    }
+
+    private void CreateTestRoom()
+    {
+        if (_currentScene == null || _defaultShader == null)
+            return;
+
+        float roomW = 6.0f;
+        float roomD = 6.0f;
+        float roomH = 4.0f;
+        float t = 0.2f;
+        Engine.Math.Vector3 center = new Engine.Math.Vector3(9.0f, 0.0f, 0.0f);
+        float y0 = center.Y;
+
+        var floor = _currentScene.CreateGameObject("Room Floor");
+        floor.Transform.Position = new Engine.Math.Vector3(center.X, y0 + t * 0.5f, center.Z);
+        floor.Transform.Scale = new Engine.Math.Vector3(roomW, t, roomD);
+        var floorR = floor.AddComponent<MeshRenderer>();
+        floorR.Mesh = Primitives.CreateCube();
+        floorR.SetDefaultShader(_defaultShader);
+
+        var wallN = _currentScene.CreateGameObject("Room Wall North");
+        wallN.Transform.Position = new Engine.Math.Vector3(center.X, y0 + roomH * 0.5f, center.Z + roomD * 0.5f);
+        wallN.Transform.Scale = new Engine.Math.Vector3(roomW, roomH, t);
+        var wallNR = wallN.AddComponent<MeshRenderer>();
+        wallNR.Mesh = Primitives.CreateCube();
+        wallNR.SetDefaultShader(_defaultShader);
+
+        var wallS = _currentScene.CreateGameObject("Room Wall South");
+        wallS.Transform.Position = new Engine.Math.Vector3(center.X, y0 + roomH * 0.5f, center.Z - roomD * 0.5f);
+        wallS.Transform.Scale = new Engine.Math.Vector3(roomW, roomH, t);
+        var wallSR = wallS.AddComponent<MeshRenderer>();
+        wallSR.Mesh = Primitives.CreateCube();
+        wallSR.SetDefaultShader(_defaultShader);
+
+        var wallE = _currentScene.CreateGameObject("Room Wall East");
+        wallE.Transform.Position = new Engine.Math.Vector3(center.X + roomW * 0.5f, y0 + roomH * 0.5f, center.Z);
+        wallE.Transform.Scale = new Engine.Math.Vector3(t, roomH, roomD);
+        var wallER = wallE.AddComponent<MeshRenderer>();
+        wallER.Mesh = Primitives.CreateCube();
+        wallER.SetDefaultShader(_defaultShader);
+
+        var wallWObj = _currentScene.CreateGameObject("Room Wall West");
+        wallWObj.Transform.Position = new Engine.Math.Vector3(center.X - roomW * 0.5f, y0 + roomH * 0.5f, center.Z);
+        wallWObj.Transform.Scale = new Engine.Math.Vector3(t, roomH, roomD);
+        var wallWR = wallWObj.AddComponent<MeshRenderer>();
+        wallWR.Mesh = Primitives.CreateCube();
+        wallWR.SetDefaultShader(_defaultShader);
+
+        float slitW = 0.35f;
+        float halfW = roomW * 0.5f;
+        float slabHalfW = (roomW - slitW) * 0.5f;
+        float slabCenterOffset = (slabHalfW * 0.5f) + (slitW * 0.5f);
+
+        var ceilL = _currentScene.CreateGameObject("Room Ceiling Left");
+        ceilL.Transform.Position = new Engine.Math.Vector3(center.X - slabCenterOffset, y0 + roomH, center.Z);
+        ceilL.Transform.Scale = new Engine.Math.Vector3(slabHalfW, t, roomD);
+        var ceilLR = ceilL.AddComponent<MeshRenderer>();
+        ceilLR.Mesh = Primitives.CreateCube();
+        ceilLR.SetDefaultShader(_defaultShader);
+
+        var ceilR = _currentScene.CreateGameObject("Room Ceiling Right");
+        ceilR.Transform.Position = new Engine.Math.Vector3(center.X + slabCenterOffset, y0 + roomH, center.Z);
+        ceilR.Transform.Scale = new Engine.Math.Vector3(slabHalfW, t, roomD);
+        var ceilRR = ceilR.AddComponent<MeshRenderer>();
+        ceilRR.Mesh = Primitives.CreateCube();
+        ceilRR.SetDefaultShader(_defaultShader);
     }
 
     private void CreateGround()
@@ -1181,13 +1305,6 @@ void main()
     public Bloom? Bloom => _bloom;
     public Vignette? Vignette => _vignette;
     public SSAO? SSAO => _ssao;
-    public PathTracingSettings PathTracingSettings => _pathTracingSettings;
-    public PathTracer? PathTracer => _pathTracer;
-    public RenderingPipelineType RenderingPipeline
-    {
-        get => _renderingPipeline;
-        set => _renderingPipeline = value;
-    }
     public bool ShowPhysicsDebug
     {
         get => _showPhysicsDebug;
@@ -1367,7 +1484,7 @@ void main()
         _bloom?.Dispose();
         _vignette?.Dispose();
         _ssao?.Dispose();
-        _pathTracer?.Dispose();
+        _inputAdapter?.Dispose();
         _imguiController?.Dispose();
         _window?.Dispose();
     }
