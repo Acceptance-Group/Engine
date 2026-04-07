@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Engine.Core;
 using ImGuiNET;
+using Silk.NET.Core.Native;
 
 namespace Engine.Editor;
 
@@ -24,6 +25,7 @@ public sealed class ImGuiController : IDisposable
     private int _height;
     private ImDrawDataPtr _drawData;
     private bool _mouseInputEnabled = true;
+    private bool _keyboardInputEnabled = true;
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr GetClipboardTextCallback(IntPtr userData);
@@ -153,8 +155,27 @@ public sealed class ImGuiController : IDisposable
 
         SetupClipboard(io);
 
+        // Set ini file path for saving/loading ImGui layout
+        string iniPath = Path.Combine(AppContext.BaseDirectory, "imgui.ini");
+        unsafe
+        {
+            byte* iniPathPtr = (byte*)SilkMarshal.StringToPtr(iniPath);
+            io.NativePtr->IniFilename = iniPathPtr;
+        }
+        io.IniSavingRate = 1.0f; // Save every frame
+
         io.DisplaySize = new Vector2(width, height);
         io.DeltaTime = 1f / 60f;
+
+
+        // On macOS, scale up UI for Retina displays
+        if (OperatingSystem.IsMacOS())
+        {
+            io.FontGlobalScale = 2.0f;
+        }
+        if (OperatingSystem.IsMacOS())
+        {
+        }
 
         io.Fonts.GetTexDataAsRGBA32(out nint _, out _, out _, out _);
 
@@ -169,7 +190,28 @@ public sealed class ImGuiController : IDisposable
                 return;
 
             string baseDir = AppContext.BaseDirectory;
-            string rid = Environment.Is64BitProcess ? "win-x64" : "win-x86";
+            string rid;
+            string libName;
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                rid = Environment.Is64BitProcess ? "win-x64" : "win-x86";
+                libName = "cimgui.dll";
+            }
+            else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                rid = "osx";
+                libName = "libcimgui.dylib";
+            }
+            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                rid = "linux-x64";
+                libName = "libcimgui.so";
+            }
+            else
+            {
+                throw new PlatformNotSupportedException($"Unsupported OS: {RuntimeInformation.OSDescription}");
+            }
 
             string? parent1 = Directory.GetParent(baseDir)?.FullName;
             string? parent2 = parent1 is not null ? Directory.GetParent(parent1)?.FullName : null;
@@ -189,7 +231,7 @@ public sealed class ImGuiController : IDisposable
                 if (string.IsNullOrWhiteSpace(root))
                     continue;
 
-                candidates[c++] = Path.Combine(root, "runtimes", rid, "native", "cimgui.dll");
+                candidates[c++] = Path.Combine(root, "runtimes", rid, "native", libName);
             }
 
             if (_cimguiHandle == IntPtr.Zero)
@@ -223,8 +265,8 @@ public sealed class ImGuiController : IDisposable
 
             if (!string.IsNullOrWhiteSpace(_loadedCimguiPath))
             {
-                Logger.Info($"[ImGui] Loaded cimgui: {_loadedCimguiPath}");
-                Console.Error.WriteLine($"[ImGui] Loaded cimgui: {_loadedCimguiPath}");
+                Logger.Info($"[ImGui] Loaded native ImGui: {_loadedCimguiPath}");
+                Console.Error.WriteLine($"[ImGui] Loaded native ImGui: {_loadedCimguiPath}");
             }
         }
     }
@@ -304,19 +346,29 @@ public sealed class ImGuiController : IDisposable
         _mouseInputEnabled = enabled;
     }
 
+    public void SetKeyboardInputEnabled(bool enabled)
+    {
+        _keyboardInputEnabled = enabled;
+    }
+
     private void UpdateInput(ImGuiIOPtr io)
     {
         if (_mouseInputEnabled)
         {
             var mp = Input.MousePosition;
-            io.AddMousePosEvent(mp.X, mp.Y);
+            // On macOS, SDL returns logical coords but ImGui expects physical pixels
+            if (OperatingSystem.IsMacOS())
+            {
+                io.AddMousePosEvent(mp.X * 2, mp.Y * 2);
+            }
+            else
+            {
+                io.AddMousePosEvent(mp.X, mp.Y);
+            }
 
-            if (Input.GetMouseButtonDown(0)) io.AddMouseButtonEvent(0, true);
-            if (Input.GetMouseButtonUp(0)) io.AddMouseButtonEvent(0, false);
-            if (Input.GetMouseButtonDown(1)) io.AddMouseButtonEvent(1, true);
-            if (Input.GetMouseButtonUp(1)) io.AddMouseButtonEvent(1, false);
-            if (Input.GetMouseButtonDown(2)) io.AddMouseButtonEvent(2, true);
-            if (Input.GetMouseButtonUp(2)) io.AddMouseButtonEvent(2, false);
+            io.AddMouseButtonEvent(0, Input.GetMouseButton(0));
+            io.AddMouseButtonEvent(1, Input.GetMouseButton(1));
+            io.AddMouseButtonEvent(2, Input.GetMouseButton(2));
 
             float wheel = Input.ScrollDelta;
             if (wheel != 0f)
@@ -330,26 +382,37 @@ public sealed class ImGuiController : IDisposable
             io.AddMouseButtonEvent(2, false);
         }
 
-        bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
-        bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-        bool alt = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
-        bool super = Input.GetKey(KeyCode.LeftSuper) || Input.GetKey(KeyCode.RightSuper);
-
-        io.AddKeyEvent(ImGuiKey.ModCtrl, ctrl);
-        io.AddKeyEvent(ImGuiKey.ModShift, shift);
-        io.AddKeyEvent(ImGuiKey.ModAlt, alt);
-        io.AddKeyEvent(ImGuiKey.ModSuper, super);
-
-        for (int i = 0; i < KeyMap.Length; i++)
+        if (_keyboardInputEnabled)
         {
-            var (key, imguiKey) = KeyMap[i];
-            if (Input.GetKeyDown(key)) io.AddKeyEvent(imguiKey, true);
-            if (Input.GetKeyUp(key)) io.AddKeyEvent(imguiKey, false);
-        }
+            bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+            bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            bool alt = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+            bool super = Input.GetKey(KeyCode.LeftSuper) || Input.GetKey(KeyCode.RightSuper);
 
-        var chars = Input.TextInput;
-        for (int i = 0; i < chars.Count; i++)
-            io.AddInputCharacter(chars[i]);
+            io.AddKeyEvent(ImGuiKey.ModCtrl, ctrl);
+            io.AddKeyEvent(ImGuiKey.ModShift, shift);
+            io.AddKeyEvent(ImGuiKey.ModAlt, alt);
+            io.AddKeyEvent(ImGuiKey.ModSuper, super);
+
+            for (int i = 0; i < KeyMap.Length; i++)
+            {
+                var (key, imguiKey) = KeyMap[i];
+                io.AddKeyEvent(imguiKey, Input.GetKey(key));
+            }
+
+            var chars = Input.TextInput;
+            for (int i = 0; i < chars.Count; i++)
+                io.AddInputCharacter(chars[i]);
+        }
+        else
+        {
+            io.AddKeyEvent(ImGuiKey.ModCtrl, false);
+            io.AddKeyEvent(ImGuiKey.ModShift, false);
+            io.AddKeyEvent(ImGuiKey.ModAlt, false);
+            io.AddKeyEvent(ImGuiKey.ModSuper, false);
+            for (int i = 0; i < KeyMap.Length; i++)
+                io.AddKeyEvent(KeyMap[i].imguiKey, false);
+        }
     }
 
     private static void SetupClipboard(ImGuiIOPtr io)

@@ -53,7 +53,6 @@ public sealed class SlangInProcessShaderCompiler : IShaderCompiler
                 return new ShaderCompileResult(Array.Empty<byte>(), "spCreateCompileRequest returned null.");
 
             SlangNative.spSetOutputContainerFormat(compileRequest, SlangNative.SlangContainerFormat.None);
-            SlangNative.spSetCompileFlags(compileRequest, SlangNative.SlangCompileFlags.NoMangling);
             SlangNative.spSetDebugInfoLevel(compileRequest, SlangNative.SlangDebugInfoLevel.None);
 
             SlangNative.spSetPassThrough(compileRequest, _useGlslang ? SlangNative.SlangPassThrough.Glslang : SlangNative.SlangPassThrough.None);

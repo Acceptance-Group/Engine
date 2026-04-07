@@ -100,7 +100,7 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
     private ImageLayout _shadowLayout = ImageLayout.Undefined;
     private Sampler _shadowSampler;
     private readonly uint _shadowResolution = 4096;
-    private readonly Format _shadowFormat = Format.D32Sfloat;
+    private readonly Format _shadowFormat = Format.R32G32Sfloat;
 
     private VkBuffer _vsmPageTableBuffer;
     private DeviceMemory _vsmPageTableMemory;
@@ -958,12 +958,12 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
             _shadowResolution,
             _shadowFormat,
             ImageTiling.Optimal,
-            ImageUsageFlags.DepthStencilAttachmentBit | ImageUsageFlags.SampledBit,
+            ImageUsageFlags.ColorAttachmentBit | ImageUsageFlags.SampledBit,
             MemoryPropertyFlags.DeviceLocalBit,
             out _shadowImage,
             out _shadowMemory);
 
-        CreateDepthImageView(_shadowImage, _shadowFormat, out _shadowView);
+        CreateImageView(_shadowImage, _shadowFormat, ImageAspectFlags.ColorBit, out _shadowView);
         _shadowLayout = ImageLayout.Undefined;
 
         SamplerCreateInfo sInfo = new()
@@ -988,7 +988,7 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
         if (_vk.CreateSampler(_device, &sInfo, null, out _shadowSampler) != Result.Success)
             throw new InvalidOperationException("vkCreateSampler (shadow) failed.");
 
-        AttachmentDescription depthAtt = new()
+        AttachmentDescription colorAtt = new()
         {
             Format = _shadowFormat,
             Samples = SampleCountFlags.Count1Bit,
@@ -997,26 +997,26 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
             StencilLoadOp = AttachmentLoadOp.DontCare,
             StencilStoreOp = AttachmentStoreOp.DontCare,
             InitialLayout = ImageLayout.Undefined,
-            FinalLayout = ImageLayout.DepthStencilReadOnlyOptimal
+            FinalLayout = ImageLayout.ShaderReadOnlyOptimal
         };
 
-        AttachmentReference depthRef = new(0, ImageLayout.DepthStencilAttachmentOptimal);
+        AttachmentReference colorRef = new(0, ImageLayout.ColorAttachmentOptimal);
 
         SubpassDescription sub = new()
         {
             PipelineBindPoint = PipelineBindPoint.Graphics,
-            ColorAttachmentCount = 0,
-            PDepthStencilAttachment = &depthRef
+            ColorAttachmentCount = 1,
+            PColorAttachments = &colorRef
         };
 
         SubpassDependency dep = new()
         {
             SrcSubpass = Vk.SubpassExternal,
             DstSubpass = 0,
-            SrcStageMask = PipelineStageFlags.FragmentShaderBit,
-            DstStageMask = PipelineStageFlags.EarlyFragmentTestsBit,
-            SrcAccessMask = AccessFlags.ShaderReadBit,
-            DstAccessMask = AccessFlags.DepthStencilAttachmentWriteBit
+            SrcStageMask = PipelineStageFlags.ColorAttachmentOutputBit,
+            DstStageMask = PipelineStageFlags.ColorAttachmentOutputBit,
+            SrcAccessMask = AccessFlags.None,
+            DstAccessMask = AccessFlags.ColorAttachmentWriteBit
         };
 
         RenderPassCreateInfo rpInfo = new()
@@ -1171,19 +1171,27 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
         };
 
         PipelineMultisampleStateCreateInfo ms = new() { SType = StructureType.PipelineMultisampleStateCreateInfo, RasterizationSamples = SampleCountFlags.Count1Bit };
+        
+        // No depth/stencil test for VSM - we write moments to color
         PipelineDepthStencilStateCreateInfo ds = new()
         {
             SType = StructureType.PipelineDepthStencilStateCreateInfo,
-            DepthTestEnable = true,
-            DepthWriteEnable = true,
-            DepthCompareOp = CompareOp.LessOrEqual
+            DepthTestEnable = false,
+            DepthWriteEnable = false
+        };
+
+        // Enable color blending for VSM moments
+        PipelineColorBlendAttachmentState colorBlendAtt = new()
+        {
+            BlendEnable = false,
+            ColorWriteMask = ColorComponentFlags.RBit | ColorComponentFlags.GBit | ColorComponentFlags.BBit | ColorComponentFlags.ABit
         };
 
         PipelineColorBlendStateCreateInfo blend = new()
         {
             SType = StructureType.PipelineColorBlendStateCreateInfo,
-            AttachmentCount = 0,
-            PAttachments = null
+            AttachmentCount = 1,
+            PAttachments = &colorBlendAtt
         };
 
         DynamicState* dynStates = stackalloc DynamicState[2];
@@ -2237,25 +2245,25 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
 
         if (hasShadowLight && _shadowPipeline.Handle != 0 && _shadowPipelineLayout.Handle != 0 && _shadowFramebuffer.Handle != 0 && _shadowRenderPass.Handle != 0 && _sceneDescriptorSets.Length != 0)
         {
-            if (_shadowLayout != ImageLayout.DepthStencilAttachmentOptimal)
+            if (_shadowLayout != ImageLayout.ColorAttachmentOptimal)
             {
                 ImageMemoryBarrier b = new()
                 {
                     SType = StructureType.ImageMemoryBarrier,
-                    SrcAccessMask = _shadowLayout == ImageLayout.DepthStencilReadOnlyOptimal ? AccessFlags.ShaderReadBit : 0,
-                    DstAccessMask = AccessFlags.DepthStencilAttachmentWriteBit,
+                    SrcAccessMask = _shadowLayout == ImageLayout.ShaderReadOnlyOptimal ? AccessFlags.ShaderReadBit : 0,
+                    DstAccessMask = AccessFlags.ColorAttachmentWriteBit,
                     OldLayout = _shadowLayout,
-                    NewLayout = ImageLayout.DepthStencilAttachmentOptimal,
+                    NewLayout = ImageLayout.ColorAttachmentOptimal,
                     SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
                     DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
                     Image = _shadowImage,
-                    SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1)
+                    SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1)
                 };
 
                 _vk.CmdPipelineBarrier(
                     cmd,
-                    _shadowLayout == ImageLayout.DepthStencilReadOnlyOptimal ? PipelineStageFlags.FragmentShaderBit : PipelineStageFlags.TopOfPipeBit,
-                    PipelineStageFlags.EarlyFragmentTestsBit,
+                    _shadowLayout == ImageLayout.ShaderReadOnlyOptimal ? PipelineStageFlags.FragmentShaderBit : PipelineStageFlags.TopOfPipeBit,
+                    PipelineStageFlags.ColorAttachmentOutputBit,
                     0,
                     0,
                     null,
@@ -2264,11 +2272,11 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
                     1,
                     &b);
 
-                _shadowLayout = ImageLayout.DepthStencilAttachmentOptimal;
+                _shadowLayout = ImageLayout.ColorAttachmentOptimal;
             }
 
-            ClearValue clearDepth = new();
-            clearDepth.DepthStencil = new ClearDepthStencilValue(1.0f, 0);
+            ClearValue clearColor = new();
+            clearColor.Color = new ClearColorValue(1.0f, 1.0f, 1.0f, 1.0f); // Clear to max depth (fully lit)
             RenderPassBeginInfo srp = new()
             {
                 SType = StructureType.RenderPassBeginInfo,
@@ -2276,7 +2284,7 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
                 Framebuffer = _shadowFramebuffer,
                 RenderArea = new Rect2D(new Offset2D(0, 0), new Extent2D(_shadowResolution, _shadowResolution)),
                 ClearValueCount = 1,
-                PClearValues = &clearDepth
+                PClearValues = &clearColor
             };
 
             _vk.CmdBeginRenderPass(cmd, &srp, SubpassContents.Inline);
@@ -2329,19 +2337,19 @@ public unsafe sealed class VulkanViewportRenderTarget : IDisposable
             ImageMemoryBarrier b2 = new()
             {
                 SType = StructureType.ImageMemoryBarrier,
-                SrcAccessMask = AccessFlags.DepthStencilAttachmentWriteBit,
+                SrcAccessMask = AccessFlags.ColorAttachmentWriteBit,
                 DstAccessMask = AccessFlags.ShaderReadBit,
-                OldLayout = ImageLayout.DepthStencilAttachmentOptimal,
-                NewLayout = ImageLayout.DepthStencilReadOnlyOptimal,
+                OldLayout = ImageLayout.ColorAttachmentOptimal,
+                NewLayout = ImageLayout.ShaderReadOnlyOptimal,
                 SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
                 DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
                 Image = _shadowImage,
-                SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1)
+                SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1)
             };
 
             _vk.CmdPipelineBarrier(
                 cmd,
-                PipelineStageFlags.LateFragmentTestsBit,
+                PipelineStageFlags.ColorAttachmentOutputBit,
                 PipelineStageFlags.FragmentShaderBit,
                 0,
                 0,

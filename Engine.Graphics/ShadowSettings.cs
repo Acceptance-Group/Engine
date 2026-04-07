@@ -18,126 +18,108 @@ public enum ShadowQuality
     Cinematic = 4
 }
 
+/// <summary>
+/// Shadow settings - Unity URP style with real parameters only
+/// </summary>
 public class ShadowSettings
 {
     public ShadowPreset Preset { get; set; } = ShadowPreset.High;
 
+    // Core shadow settings
     public bool Enabled { get; set; } = true;
-    public int ShadowMapResolution { get; set; } = 4096;
-    public float DepthBias { get; set; } = 0.002f;
-    public float NormalBias { get; set; } = 1.0f;
-    public float ShadowDistance { get; set; } = 500.0f;
-    public float ShadowOpacity { get; set; } = 0.8f;
-
-    public float LightSize { get; set; } = 18.0f;
-    public float ShadowContrast { get; set; } = 1.15f;
-    public float AmbientInShadow { get; set; } = 0.65f;
-
-    public float SsaoStrength { get; set; } = 0.0f;
+    public int ShadowMapResolution { get; set; } = 4096; // 1024, 2048, 4096, 8192
+    public float ShadowDistance { get; set; } = 500.0f; // How far shadows are rendered
     
-    public bool SoftShadows { get; set; } = true;
-    public ShadowQuality Quality { get; set; } = ShadowQuality.Ultra;
+    // VSM (Variance Shadow Maps) parameters
+    public bool SoftShadows { get; set; } = true; // Use PCF filtering
+    public float ShadowSoftness { get; set; } = 5.0f; // Softness of shadow edges (filter radius multiplier)
+    public float ShadowStrength { get; set; } = 0.8f; // Opacity of shadows (0 = no shadows, 1 = full black)
     
+    // Bias settings
+    public float DepthBias { get; set; } = 0.005f; // Depth bias to prevent shadow acne
+    public float NormalBias { get; set; } = 0.0f; // Normal offset bias
+    
+    // VSM quality parameters
+    public float VsmMinVariance { get; set; } = 0.00001f; // Minimum variance to prevent artifacts
+    public float VsmLightBleedReduction { get; set; } = 0.5f; // Reduce light bleeding (0-1)
+    
+    // Cascade settings (for directional lights)
     public bool UseCascadedShadowMaps { get; set; } = true;
-    public int CascadeCount { get; set; } = 8;
-    public float[] CascadeSplits { get; set; } = new float[] { 0.05f, 0.15f, 0.25f, 0.30f, 0.35f, 0.50f, 0.75f, 1.0f };
-    public float CascadeBlendArea { get; set; } = 0.05f;
+    public int CascadeCount { get; set; } = 4; // 1-4 cascades
+    public float[] CascadeSplits { get; set; } = new float[] { 0.067f, 0.133f, 0.267f, 1.0f }; // Normalized split distances
+    public ShadowQuality Quality { get; set; } = ShadowQuality.High;
 
-    public bool UseVirtualShadowMaps { get; set; } = true;
-    public int VsmPageSize { get; set; } = 128;
-    public int VsmAtlasSize { get; set; } = 4096;
-    public int VsmMaxPhysicalPages { get; set; } = 4096;
-    public int VsmClipmapLevels { get; set; } = 6;
-    public int VsmFeedbackResolution { get; set; } = 512;
-
+    /// <summary>
+    /// Apply preset quality settings
+    /// </summary>
     public void ApplyPreset(ShadowPreset preset)
     {
         Preset = preset;
-        UseCascadedShadowMaps = false;
 
         switch (preset)
         {
             case ShadowPreset.Off:
                 Enabled = false;
-                UseVirtualShadowMaps = false;
-                SoftShadows = false;
-                ShadowOpacity = 0.0f;
                 break;
 
             case ShadowPreset.Low:
                 Enabled = true;
-                UseVirtualShadowMaps = true;
                 SoftShadows = true;
                 Quality = ShadowQuality.Low;
+                ShadowMapResolution = 1024;
                 ShadowDistance = 80.0f;
-                ShadowOpacity = 0.7f;
-                DepthBias = 0.003f;
-                NormalBias = 1.0f;
-                LightSize = 24.0f;
-                ShadowContrast = 1.05f;
-                AmbientInShadow = 0.70f;
-                VsmPageSize = 128;
-                VsmAtlasSize = 2048;
-                VsmMaxPhysicalPages = 2048;
-                VsmClipmapLevels = 4;
-                VsmFeedbackResolution = 256;
+                ShadowStrength = 0.7f;
+                ShadowSoftness = 3.0f;
+                DepthBias = 0.01f;
+                VsmMinVariance = 0.0001f;
+                VsmLightBleedReduction = 0.7f;
+                CascadeCount = 2;
+                CascadeSplits = new float[] { 0.1f, 1.0f };
                 break;
 
             case ShadowPreset.Medium:
                 Enabled = true;
-                UseVirtualShadowMaps = true;
                 SoftShadows = true;
                 Quality = ShadowQuality.Medium;
+                ShadowMapResolution = 2048;
                 ShadowDistance = 150.0f;
-                ShadowOpacity = 0.75f;
-                DepthBias = 0.0025f;
-                NormalBias = 1.0f;
-                LightSize = 20.0f;
-                ShadowContrast = 1.10f;
-                AmbientInShadow = 0.68f;
-                VsmPageSize = 128;
-                VsmAtlasSize = 4096;
-                VsmMaxPhysicalPages = 4096;
-                VsmClipmapLevels = 5;
-                VsmFeedbackResolution = 384;
+                ShadowStrength = 0.75f;
+                ShadowSoftness = 4.0f;
+                DepthBias = 0.008f;
+                VsmMinVariance = 0.00005f;
+                VsmLightBleedReduction = 0.6f;
+                CascadeCount = 3;
+                CascadeSplits = new float[] { 0.08f, 0.2f, 1.0f };
                 break;
 
             case ShadowPreset.High:
                 Enabled = true;
-                UseVirtualShadowMaps = true;
                 SoftShadows = true;
                 Quality = ShadowQuality.High;
+                ShadowMapResolution = 4096;
                 ShadowDistance = 250.0f;
-                ShadowOpacity = 0.8f;
-                DepthBias = 0.002f;
-                NormalBias = 1.0f;
-                LightSize = 18.0f;
-                ShadowContrast = 1.15f;
-                AmbientInShadow = 0.65f;
-                VsmPageSize = 128;
-                VsmAtlasSize = 4096;
-                VsmMaxPhysicalPages = 6144;
-                VsmClipmapLevels = 6;
-                VsmFeedbackResolution = 512;
+                ShadowStrength = 0.8f;
+                ShadowSoftness = 5.0f;
+                DepthBias = 0.005f;
+                VsmMinVariance = 0.00001f;
+                VsmLightBleedReduction = 0.5f;
+                CascadeCount = 4;
+                CascadeSplits = new float[] { 0.067f, 0.133f, 0.267f, 1.0f };
                 break;
 
             case ShadowPreset.Epic:
                 Enabled = true;
-                UseVirtualShadowMaps = true;
                 SoftShadows = true;
-                Quality = ShadowQuality.Ultra;
+                Quality = ShadowQuality.Cinematic;
+                ShadowMapResolution = 8192;
                 ShadowDistance = 400.0f;
-                ShadowOpacity = 0.85f;
-                DepthBias = 0.0015f;
-                NormalBias = 1.0f;
-                LightSize = 16.0f;
-                ShadowContrast = 1.20f;
-                AmbientInShadow = 0.62f;
-                VsmPageSize = 128;
-                VsmAtlasSize = 8192;
-                VsmMaxPhysicalPages = 8192;
-                VsmClipmapLevels = 7;
-                VsmFeedbackResolution = 768;
+                ShadowStrength = 0.85f;
+                ShadowSoftness = 6.0f;
+                DepthBias = 0.003f;
+                VsmMinVariance = 0.000005f;
+                VsmLightBleedReduction = 0.4f;
+                CascadeCount = 4;
+                CascadeSplits = new float[] { 0.05f, 0.1f, 0.2f, 1.0f };
                 break;
         }
     }

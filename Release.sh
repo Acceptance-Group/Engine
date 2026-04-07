@@ -44,6 +44,44 @@ mkdir -p "${APP_BUNDLE_PATH}/Contents/Resources"
 echo "Copying published files..."
 cp -R "${OUTPUT_DIR}/publish/"* "${APP_BUNDLE_PATH}/Contents/MacOS/"
 
+echo "Setting up native Slang libraries for macOS..."
+MACOS_DIR="${APP_BUNDLE_PATH}/Contents/MacOS"
+RUNTIMES_NATIVE="${MACOS_DIR}/runtimes/${RUNTIME_ID}/native"
+
+# Copy real Slang libraries (not stub files)
+if [ -d "${RUNTIMES_NATIVE}" ]; then
+    # Find and copy real Mach-O dylibs, skip text stubs
+    for lib in "${RUNTIMES_NATIVE}"/*.dylib; do
+        if [ -f "$lib" ]; then
+            file_type=$(file -b "$lib" | head -c 20)
+            if [[ "$file_type" == *"Mach-O"* ]]; then
+                basename_lib=$(basename "$lib")
+                echo "  Copying real library: ${basename_lib}"
+                cp "$lib" "${MACOS_DIR}/${basename_lib}"
+            fi
+        fi
+    done
+    
+    # Create proper symlinks in root MacOS directory
+    cd "${MACOS_DIR}"
+    
+    # Create libvulkan.dylib -> MoltenVK symlink for Silk.NET
+    if [ -f "${RUNTIMES_NATIVE}/libMoltenVK.dylib" ] || [ -f "/opt/homebrew/Cellar/molten-vk/1.4.1/lib/libMoltenVK.dylib" ]; then
+        MOLTENVK_SRC="/opt/homebrew/Cellar/molten-vk/1.4.1/lib/libMoltenVK.dylib"
+        if [ ! -f "libMoltenVK.dylib" ]; then
+            cp "$MOLTENVK_SRC" "libMoltenVK.dylib" 2>/dev/null || true
+        fi
+        ln -sf libMoltenVK.dylib libvulkan.dylib 2>/dev/null || true
+        echo "  Created libvulkan.dylib symlink to MoltenVK"
+    fi
+    
+    ln -sf libslang-compiler.0.2025.24.1.dylib libslang.dylib 2>/dev/null || true
+    ln -sf libslang-compiler.0.2025.24.1.dylib libslang-compiler.dylib 2>/dev/null || true
+    ln -sf libslang-rt.0.2025.24.1.dylib libslang-rt.dylib 2>/dev/null || true
+    ln -sf libgfx.0.2025.24.1.dylib libgfx.dylib 2>/dev/null || true
+    cd "${PROJECT_DIR}"
+fi
+
 EXECUTABLE_NAME="Engine.Editor"
 if [ ! -f "${APP_BUNDLE_PATH}/Contents/MacOS/${EXECUTABLE_NAME}" ]; then
     echo "Error: Executable ${EXECUTABLE_NAME} not found in publish output"
@@ -87,6 +125,9 @@ EOF
 cat > "${APP_BUNDLE_PATH}/Contents/MacOS/launcher.sh" <<'EOF'
 #!/bin/bash
 cd "$(dirname "$0")"
+# Set library paths for MoltenVK and native libraries
+export DYLD_LIBRARY_PATH="$(dirname "$0"):${DYLD_LIBRARY_PATH}"
+export DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$0"):/opt/homebrew/lib:/usr/local/lib:${DYLD_FALLBACK_LIBRARY_PATH}"
 exec ./Engine.Editor "$@"
 EOF
 chmod +x "${APP_BUNDLE_PATH}/Contents/MacOS/launcher.sh"

@@ -7,8 +7,14 @@ namespace Engine.Editor;
 class Program
 {
     [ModuleInitializer]
-    internal static void BootstrapImGuiNative()
+    internal static void BootstrapAll()
     {
+        // Initialize macOS MoltenVK support FIRST, before any Vulkan calls
+        if (OperatingSystem.IsMacOS())
+        {
+            MacOSInitializer.Initialize();
+        }
+        
         ImGuiController.BootstrapNative();
     }
 

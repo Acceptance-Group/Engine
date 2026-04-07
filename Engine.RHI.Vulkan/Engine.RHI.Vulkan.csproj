@@ -13,7 +13,17 @@
     <PackageReference Include="Silk.NET.Vulkan.Extensions.KHR" Version="2.22.0" />
     <PackageReference Include="Silk.NET.Vulkan.Extensions.EXT" Version="2.22.0" />
     <PackageReference Include="Silk.NET.Direct3D12" Version="2.22.0" />
-    <PackageReference Include="Silk.NET.Windowing" Version="2.22.0" />
+    <PackageReference Include="Silk.NET.Windowing.Common" Version="2.22.0" />
+  </ItemGroup>
+  
+  <!-- macOS: Use SDL -->
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <PackageReference Include="Silk.NET.Windowing.Sdl" Version="2.22.0" />
+  </ItemGroup>
+  
+  <!-- Other platforms: Use GLFW -->
+  <ItemGroup Condition="!$([MSBuild]::IsOSPlatform('OSX'))">
+    <PackageReference Include="Silk.NET.Windowing.Glfw" Version="2.22.0" />
   </ItemGroup>
 
   <ItemGroup>

@@ -40,6 +40,7 @@ public sealed class ViewportWindow
     private int _lastViewportWidth;
     private int _lastViewportHeight;
     public bool IsHovered => _isHovered;
+    public bool IsFocused => ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows);
     public RenderingMode CurrentRenderingMode => RenderingMode.Default;
     public TransformGizmoMode CurrentGizmoMode => _gizmoMode;
     public bool IsDraggingGizmo => _isDraggingGizmo;

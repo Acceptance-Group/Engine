@@ -132,14 +132,24 @@ public sealed class EditorApplication : IDisposable
 
             _input = new InputAdapter(_window);
 
+            // On macOS Retina, window size is in logical points but we need physical pixels
+            // SDL on macOS reports logical size (e.g. 1470x828) but framebuffer is 2x larger
+            int winWidth = _window.Size.X;
+            int winHeight = _window.Size.Y;
+            if (OperatingSystem.IsMacOS())
+            {
+                winWidth *= 2;
+                winHeight *= 2;
+            }
+
             _device = new VulkanRhiFactory().CreateVulkanDevice(
                 _window.VkSurface,
-                (uint)_window.Size.X,
-                (uint)_window.Size.Y,
+                (uint)winWidth,
+                (uint)winHeight,
                 enableValidationLayers: true);
             _vkDevice = (IVulkanRhiDevice)_device;
 
-            _imgui = new ImGuiController(_window.Size.X, _window.Size.Y);
+            _imgui = new ImGuiController(winWidth, winHeight);
             _imguiRenderer = new ImGuiVulkanRenderer(_vkDevice.GetContext());
             _imguiRenderer.SetImGuiContext(_imgui.Context);
 
@@ -252,8 +262,17 @@ public sealed class EditorApplication : IDisposable
         {
             _lastWindowWidth = _window.Size.X;
             _lastWindowHeight = _window.Size.Y;
-            _imgui?.Resize(_lastWindowWidth, _lastWindowHeight);
-            _vkDevice?.Resize((uint)_lastWindowWidth, (uint)_lastWindowHeight);
+            
+            int fbWidth = _lastWindowWidth;
+            int fbHeight = _lastWindowHeight;
+            if (OperatingSystem.IsMacOS())
+            {
+                fbWidth *= 2;
+                fbHeight *= 2;
+            }
+            
+            _imgui?.Resize(fbWidth, fbHeight);
+            _vkDevice?.Resize((uint)fbWidth, (uint)fbHeight);
         }
         _imgui?.BeginFrame((float)deltaTime);
 
@@ -263,13 +282,14 @@ public sealed class EditorApplication : IDisposable
 
         if (_editorCamera != null)
         {
-            bool canCapture = _viewportWindow?.IsHovered == true;
+            bool canCapture = _viewportWindow?.IsHovered == true || _viewportWindow?.IsFocused == true;
             _cameraController?.Update((float)deltaTime, canCapture);
 
             bool capturing = _cameraController?.IsCapturing == true;
             SetCursorCaptured(capturing);
             SetImGuiCursorHidden(capturing);
             _imgui?.SetMouseInputEnabled(!capturing);
+            _imgui?.SetKeyboardInputEnabled(!capturing);
 
             if (ViewportContentSize.X >= 1 && ViewportContentSize.Y >= 1)
             {
@@ -690,19 +710,40 @@ GBufferOut GBufferPS(VSOut input)
 struct ShadowVSOut
 {
     float4 PositionCS : SV_Position;
+    float Depth : SV_Depth;
 };
 
 ShadowVSOut ShadowVS(VSIn input)
 {
     ShadowVSOut o;
     float4 posWS = mul(gPush.Model, float4(input.Position, 1.0));
-    o.PositionCS = mul(gGlobals.LightViewProjection, posWS);
+    float4 posLS = mul(gGlobals.LightViewProjection, posWS);
+    o.PositionCS = posLS;
+    // Store depth in [0,1] range
+    o.Depth = posLS.z / posLS.w * 0.5 + 0.5;
     return o;
 }
 
-float4 ShadowPS(ShadowVSOut input) : SV_Target
+struct ShadowPSOut
 {
-    return 0.0;
+    float2 Moments : SV_Target0;
+};
+
+ShadowPSOut ShadowPS(ShadowVSOut input)
+{
+    // EVSM: store exponential moments
+    // Bias depth to avoid precision issues
+    float depth = saturate(input.Depth);
+    float biasedDepth = depth * 0.98 + 0.01; // Remap to [0.01, 0.99]
+    
+    // Exponential moments for numerical stability
+    float expFactor = 10.0;
+    float m1 = exp(biasedDepth * expFactor);     // First moment: E[x]
+    float m2 = exp(biasedDepth * biasedDepth * expFactor); // Second moment: E[x²]
+    
+    ShadowPSOut o;
+    o.Moments = float2(m1, m2);
+    return o;
 }
 """;
 
@@ -734,10 +775,10 @@ float4 ShadowPS(ShadowVSOut input) : SV_Target
             const string ssgiSource = """
 struct SceneGlobals
 {
-    row_major float4x4 ViewProjection;
-    row_major float4x4 InvViewProjection;
-    row_major float4x4 PrevViewProjection;
-    row_major float4x4 LightViewProjection;
+    float4x4 ViewProjection;
+    float4x4 InvViewProjection;
+    float4x4 PrevViewProjection;
+    float4x4 LightViewProjection;
     float3 CameraPosition;
     float CameraTanHalfFovY;
     float3 CameraForward;
@@ -1035,10 +1076,10 @@ float4 SSGIPS(VSOut input) : SV_Target
             const string skySource = """
 struct SceneGlobals
 {
-    row_major float4x4 ViewProjection;
-    row_major float4x4 InvViewProjection;
-    row_major float4x4 PrevViewProjection;
-    row_major float4x4 LightViewProjection;
+    float4x4 ViewProjection;
+    float4x4 InvViewProjection;
+    float4x4 PrevViewProjection;
+    float4x4 LightViewProjection;
     float3 CameraPosition;
     float CameraTanHalfFovY;
     float3 CameraForward;
@@ -1168,7 +1209,7 @@ float4 SkyPS(VSOut input) : SV_Target
             const string gizmoSource = """
 struct PushConstants
 {
-    row_major float4x4 Model;
+    float4x4 Model;
     float4 Color;
 };
 
@@ -1176,10 +1217,10 @@ struct PushConstants
 
 struct SceneGlobals
 {
-    row_major float4x4 ViewProjection;
-    row_major float4x4 InvViewProjection;
-    row_major float4x4 PrevViewProjection;
-    row_major float4x4 LightViewProjection;
+    float4x4 ViewProjection;
+    float4x4 InvViewProjection;
+    float4x4 PrevViewProjection;
+    float4x4 LightViewProjection;
     float3 CameraPosition;
     float CameraTanHalfFovY;
     float3 CameraForward;

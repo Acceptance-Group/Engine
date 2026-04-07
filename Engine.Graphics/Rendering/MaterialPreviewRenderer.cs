@@ -54,7 +54,8 @@ public unsafe sealed class MaterialPreviewRenderer : IDisposable
     private uint _width = 256;
     private uint _height = 256;
 
-    private readonly IShaderCompiler _shaderCompiler = new DxcShaderCompiler();
+    private readonly IShaderCompiler _shaderCompiler = 
+        OperatingSystem.IsMacOS() ? new SlangInProcessShaderCompiler() : OperatingSystem.IsMacOS() ? new SlangInProcessShaderCompiler() : OperatingSystem.IsMacOS() ? new SlangInProcessShaderCompiler() : OperatingSystem.IsMacOS() ? new SlangInProcessShaderCompiler() : OperatingSystem.IsMacOS() ? new SlangInProcessShaderCompiler() : new DxcShaderCompiler();
 
     public ImageView ColorView => _colorView;
     public Sampler Sampler => _sampler;
@@ -460,7 +461,7 @@ public unsafe sealed class MaterialPreviewRenderer : IDisposable
         string hlsl = """
 cbuffer Uniforms : register(b0)
 {
-    row_major float4x4 uViewProjection;
+    float4x4 uViewProjection;
     float4 uBaseColor;
     float4 uLightDirection;
     float4 uCameraPosition;
@@ -616,8 +617,8 @@ float4 PSMain(VSOut input) : SV_Target
 
     private void CreatePipeline()
     {
-        var vsEntry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("VSMain");
-        var psEntry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("PSMain");
+        var vsEntry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("main");
+        var psEntry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("main");
 
         try
         {

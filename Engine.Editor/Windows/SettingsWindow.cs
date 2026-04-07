@@ -49,52 +49,58 @@ public sealed class SettingsWindow
                         shadowSettings.ShadowMapResolution = resolution;
                     }
 
-                    float depthBias = shadowSettings.DepthBias;
-                    if (ImGui.SliderFloat("Depth Bias", ref depthBias, 0.0f, 0.01f))
-                    {
-                        shadowSettings.DepthBias = depthBias;
-                    }
-
                     float shadowDistance = shadowSettings.ShadowDistance;
                     if (ImGui.SliderFloat("Shadow Distance", ref shadowDistance, 1.0f, 1000.0f))
                     {
                         shadowSettings.ShadowDistance = shadowDistance;
                     }
 
-                    float shadowOpacity = shadowSettings.ShadowOpacity;
-                    if (ImGui.SliderFloat("Shadow Opacity", ref shadowOpacity, 0.0f, 1.0f))
+                    float shadowStrength = shadowSettings.ShadowStrength;
+                    if (ImGui.SliderFloat("Shadow Strength", ref shadowStrength, 0.0f, 1.0f))
                     {
-                        shadowSettings.ShadowOpacity = shadowOpacity;
+                        shadowSettings.ShadowStrength = shadowStrength;
                     }
 
-                    float lightSize = shadowSettings.LightSize;
-                    if (ImGui.SliderFloat("Light Size (texels)", ref lightSize, 0.0f, 64.0f))
+                    bool softShadows = shadowSettings.SoftShadows;
+                    if (ImGui.Checkbox("Soft Shadows (VSM + PCF)", ref softShadows))
                     {
-                        shadowSettings.LightSize = lightSize;
+                        shadowSettings.SoftShadows = softShadows;
                     }
 
-                    float contrast = shadowSettings.ShadowContrast;
-                    if (ImGui.SliderFloat("Shadow Contrast", ref contrast, 0.5f, 2.0f))
+                    float shadowSoftness = shadowSettings.ShadowSoftness;
+                    if (ImGui.SliderFloat("Shadow Softness", ref shadowSoftness, 0.0f, 20.0f))
                     {
-                        shadowSettings.ShadowContrast = contrast;
+                        shadowSettings.ShadowSoftness = shadowSoftness;
                     }
 
-                    float ambientInShadow = shadowSettings.AmbientInShadow;
-                    if (ImGui.SliderFloat("Ambient In Shadow", ref ambientInShadow, 0.0f, 1.0f))
+                    float depthBias = shadowSettings.DepthBias;
+                    if (ImGui.SliderFloat("Depth Bias", ref depthBias, 0.0f, 0.05f))
                     {
-                        shadowSettings.AmbientInShadow = ambientInShadow;
+                        shadowSettings.DepthBias = depthBias;
                     }
 
-                    float ssaoStrength = shadowSettings.SsaoStrength;
-                    if (ImGui.SliderFloat("SSAO Strength", ref ssaoStrength, 0.0f, 1.0f))
+                    float minVariance = shadowSettings.VsmMinVariance;
+                    if (ImGui.SliderFloat("VSM Min Variance", ref minVariance, 0.0f, 0.001f, "%.6f"))
                     {
-                        shadowSettings.SsaoStrength = ssaoStrength;
+                        shadowSettings.VsmMinVariance = minVariance;
                     }
 
-                    float blendArea = shadowSettings.CascadeBlendArea;
-                    if (ImGui.SliderFloat("Cascade Blend Area", ref blendArea, 0.0f, 0.25f))
+                    float lightBleed = shadowSettings.VsmLightBleedReduction;
+                    if (ImGui.SliderFloat("Light Bleed Reduction", ref lightBleed, 0.0f, 1.0f))
                     {
-                        shadowSettings.CascadeBlendArea = blendArea;
+                        shadowSettings.VsmLightBleedReduction = lightBleed;
+                    }
+
+                    bool useCSM = shadowSettings.UseCascadedShadowMaps;
+                    if (ImGui.Checkbox("Cascaded Shadow Maps", ref useCSM))
+                    {
+                        shadowSettings.UseCascadedShadowMaps = useCSM;
+                    }
+
+                    int cascadeCount = shadowSettings.CascadeCount;
+                    if (useCSM && ImGui.SliderInt("Cascade Count", ref cascadeCount, 1, 4))
+                    {
+                        shadowSettings.CascadeCount = cascadeCount;
                     }
 
                     int maxLights = _editor.ClusterMaxLightsPerCluster;

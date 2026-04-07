@@ -43,7 +43,9 @@ public sealed class FreeLookCameraController
         if (!canCaptureMouse && !_mouseCaptured)
             return;
 
-        if (!_mouseCaptured && canCaptureMouse && Input.GetMouseButtonDown(RightMouseButton))
+        bool rightMouseHeld = Input.GetMouseButton(RightMouseButton);
+
+        if (!_mouseCaptured && canCaptureMouse && rightMouseHeld)
         {
             SyncFromCamera();
             _mouseCaptured = true;
@@ -51,7 +53,7 @@ public sealed class FreeLookCameraController
             Input.OverrideMousePosition(Input.MousePosition);
         }
 
-        if (_mouseCaptured && Input.GetMouseButtonUp(RightMouseButton))
+        if (_mouseCaptured && !rightMouseHeld)
         {
             _mouseCaptured = false;
         }

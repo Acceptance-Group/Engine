@@ -138,7 +138,11 @@ public sealed class SlangShaderCompiler : IShaderCompiler
         if (OperatingSystem.IsLinux())
             return Environment.Is64BitProcess ? "linux-x64" : "linux-x86";
         if (OperatingSystem.IsMacOS())
-            return "osx-x64";
+        {
+            // Detect ARM64 vs x64 on macOS
+            return System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == 
+                   System.Runtime.InteropServices.Architecture.Arm64 ? "osx-arm64" : "osx-x64";
+        }
 
         return "win-x64";
     }
