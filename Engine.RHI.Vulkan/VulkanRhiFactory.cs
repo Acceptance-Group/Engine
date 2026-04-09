@@ -207,6 +207,7 @@ internal sealed class VulkanDevice : IRhiDevice, IVulkanRhiDevice
 
     private readonly bool _enableValidationLayers;
     private readonly string[] _instanceExtensions;
+    public bool RayTracingAvailable { get; private set; } = false;
     private ExtDebugUtils? _debugUtils;
     private DebugUtilsMessengerEXT _debugMessenger;
 
@@ -963,6 +964,7 @@ internal sealed class VulkanDevice : IRhiDevice, IVulkanRhiDevice
             throw new InvalidOperationException($"vkCreateDevice failed: {r}");
 
         _device = device;
+        RayTracingAvailable = rayTracingCandidate;
         _vk.GetDeviceQueue(_device, _graphicsQueueFamilyIndex, 0, out _graphicsQueue);
         _vk.GetDeviceQueue(_device, _presentQueueFamilyIndex, 0, out _presentQueue);
     }

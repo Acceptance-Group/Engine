@@ -58,12 +58,117 @@ public unsafe sealed class VulkanViewportRenderer : IDisposable
     private uint _taaFrameIndex;
     private Matrix4 _prevViewProjection = Matrix4.Identity;
     private bool _hasPrevViewProjection;
+    private Vector3 _prevCameraPosition;
+    private bool _hasPrevCameraPosition;
 
     private Image _depthImage;
     private DeviceMemory _depthMemory;
     private ImageView _depthView;
     private ImageLayout _depthLayout = ImageLayout.Undefined;
     private readonly Format _depthFormat = Format.D32Sfloat;
+
+    // G-Buffer for deferred rendering
+    private Image _gbufferNormalImage;
+    private DeviceMemory _gbufferNormalMemory;
+    private ImageView _gbufferNormalView;
+    private ImageLayout _gbufferNormalLayout = ImageLayout.Undefined;
+
+    private Image _gbufferAlbedoImage;
+    private DeviceMemory _gbufferAlbedoMemory;
+    private ImageView _gbufferAlbedoView;
+    private ImageLayout _gbufferAlbedoLayout = ImageLayout.Undefined;
+
+    private Image _gbufferPbrImage;
+    private DeviceMemory _gbufferPbrMemory;
+    private ImageView _gbufferPbrView;
+    private ImageLayout _gbufferPbrLayout = ImageLayout.Undefined;
+
+    // Motion Vectors buffer for Motion Blur
+    private Image _gbufferMotionVectorsImage;
+    private DeviceMemory _gbufferMotionVectorsMemory;
+    private ImageView _gbufferMotionVectorsView;
+    private ImageLayout _gbufferMotionVectorsLayout = ImageLayout.Undefined;
+    private PipelineLayout _motionVectorsPipelineLayout;
+    private Pipeline _motionVectorsPipeline;
+    private ShaderModule _motionVectorsCsModule;
+    private byte[]? _motionVectorsCsSpirv;
+
+    private RenderPass _gbufferRenderPass;
+    private Framebuffer _gbufferFramebuffer;
+
+    // SSGI (Screen Space Global Illumination)
+    private Image _ssgiImage;
+    private DeviceMemory _ssgiMemory;
+    private ImageView _ssgiView;
+    private ImageLayout _ssgiLayout = ImageLayout.Undefined;
+    private DescriptorSetLayout _ssgiDescriptorSetLayout;
+    private DescriptorSet _ssgiDescriptorSet;
+    private PipelineLayout _ssgiPipelineLayout;
+    private Pipeline _ssgiPipeline;
+    private ShaderModule _ssgiCsModule;
+    private byte[]? _ssgiCsSpirv;
+
+
+    // Bloom
+    private Image _bloomImage;
+    private DeviceMemory _bloomImageMemory;
+    private ImageView _bloomImageView;
+    private ImageLayout _bloomImageLayout = ImageLayout.Undefined;
+    private Image _bloomTempImage;
+    private DeviceMemory _bloomTempMemory;
+    private ImageView _bloomTempView;
+    private ImageLayout _bloomTempLayout = ImageLayout.Undefined;
+    private DescriptorSetLayout _bloomDescriptorSetLayout;
+    private DescriptorSet _bloomDownDescriptorSet;
+    private DescriptorSet _bloomUpDescriptorSet;
+    private PipelineLayout _bloomDownPipelineLayout;
+    private Pipeline _bloomDownPipeline;
+    private ShaderModule _bloomDownCsModule;
+    private byte[]? _bloomDownCsSpirv;
+    private PipelineLayout _bloomUpPipelineLayout;
+    private Pipeline _bloomUpPipeline;
+    private ShaderModule _bloomUpCsModule;
+    private byte[]? _bloomUpCsSpirv;
+    private PipelineLayout _bloomCompositePipelineLayout;
+    private Pipeline _bloomCompositePipeline;
+    private ShaderModule _bloomCompositeCsModule;
+    private byte[]? _bloomCompositeCsSpirv;
+    public bool EnableBloom { get; set; } = false;
+    public float BloomThreshold { get; set; } = 1.0f;
+    public float BloomIntensity { get; set; } = 0.04f;
+
+    // Vignette
+    public bool EnableVignette { get; set; } = false;
+    public float VignetteIntensity { get; set; } = 0.5f;
+    public float VignetteRadius { get; set; } = 0.75f;
+    public float VignetteSmoothness { get; set; } = 0.5f;
+    private PipelineLayout _vignettePipelineLayout;
+    private Pipeline _vignettePipeline;
+    private ShaderModule _vignetteCsModule;
+    private byte[]? _vignetteCsSpirv;
+
+    // SSR (Screen-Space Reflections)
+    private Image _ssrImage;
+    private DeviceMemory _ssrMemory;
+    private ImageView _ssrView;
+    private ImageLayout _ssrLayout = ImageLayout.Undefined;
+    private DescriptorSetLayout _ssrDescriptorSetLayout;
+    private DescriptorSet _ssrDescriptorSet;
+    private PipelineLayout _ssrPipelineLayout;
+    private Pipeline _ssrPipeline;
+    private ShaderModule _ssrCsModule;
+    private byte[]? _ssrCsSpirv;
+    public bool EnableSsr { get; set; } = false;
+
+    // Deferred Lighting Pipeline
+    private PipelineLayout _deferredLightingPipelineLayout;
+    private Pipeline _deferredLightingPipeline;
+    private ShaderModule _deferredLightingCsModule;
+    private byte[]? _deferredLightingCsSpirv;
+    private DescriptorSetLayout _deferredDescriptorSetLayout;
+    private DescriptorPool _deferredDescriptorPool;
+    private DescriptorSet _deferredDescriptorSet;
+
     // Directional cascade shadow format (depth compare)
     private readonly Format _shadowFormat = Format.D32Sfloat;
     // Spot/point moment shadow format (legacy VSM path kept for compatibility)
@@ -263,6 +368,7 @@ public unsafe sealed class VulkanViewportRenderer : IDisposable
 cbuffer Globals : register(b0)
 {
     float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
     float4x4 gView;
     float4x4 gLightViewProjection0;
     float4x4 gLightViewProjection1;
@@ -522,7 +628,8 @@ PSOut PSMain(VSOut input)
         float nearPlane = 0.1f;
         float farPlane = global::System.MathF.Max(nearPlane + 0.5f, light.Range);
 
-        Matrix4 proj = Matrix4.CreatePerspectiveFieldOfViewReversedZ(fov, 1.0f, nearPlane, farPlane);
+        // Forward-Z for shadow maps (LessOrEqual, clear=1.0) — Vulkan clip Z in [0,1]
+        Matrix4 proj = Matrix4.CreatePerspectiveFieldOfView(fov, 1.0f, nearPlane, farPlane);
         return proj * view;
     }
 
@@ -545,7 +652,8 @@ PSOut PSMain(VSOut input)
         }
 
         Matrix4 view = Matrix4.CreateLookAt(pos, pos + dir, up);
-        Matrix4 proj = Matrix4.CreatePerspectiveFieldOfViewReversedZ(global::System.MathF.PI * 0.5f, 1.0f, nearPlane, farPlane);
+        // Forward-Z for shadow maps (LessOrEqual, clear=1.0)
+        Matrix4 proj = Matrix4.CreatePerspectiveFieldOfView(global::System.MathF.PI * 0.5f, 1.0f, nearPlane, farPlane);
         return proj * view;
     }
 
@@ -574,7 +682,10 @@ PSOut PSMain(VSOut input)
         public Matrix4 Model;
         public Vector4 BaseColor;
         public uint CascadeIndex;
-        public Vector3 _pad0; // object motion (world-space translation delta)
+        public uint _pad0; // padding to match HLSL alignment
+        public uint _pad1;
+        public uint _pad2;
+        public uint _pad3; // extra padding for HLSL float3 alignment
         public Vector4 PbrParams;
     }
 
@@ -601,6 +712,7 @@ PSOut PSMain(VSOut input)
         public uint FeatureFlags;
         public Vector3 _pad0;
         public Vector4 CameraPosition;
+        public Vector4 CameraVelocity; // xyz = velocity, w = speed
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -647,6 +759,86 @@ PSOut PSMain(VSOut input)
     public Sampler Sampler => _sampler;
     public ImageLayout ShaderReadLayout => ImageLayout.ShaderReadOnlyOptimal;
 
+    public bool IsDeferredRendering { get; private set; } = true;
+    public ImageView GBufferNormalView => _gbufferNormalView;
+    public ImageView GBufferAlbedoView => _gbufferAlbedoView;
+    public ImageView GBufferPbrView => _gbufferPbrView;
+    public ImageView SsgiView => _ssgiView;
+
+    public bool EnableSsgi { get; set; } = false;
+    public bool EnableDeferredLighting
+    {
+        get => !_useForwardShader;
+        set
+        {
+            bool newValue = value;
+            _useForwardShader = !newValue;
+            
+            // When switching to Forward+, disable Deferred-only effects
+            if (!newValue)
+            {
+                EnableSsgi = false;
+                EnableSsr = false;
+                EnableBloom = false;
+                EnableVignette = false;
+                
+            }
+            
+            // Destroy forward pipelines to recreate with correct mode
+            if (_forwardPipelineStride8.Handle != 0)
+            {
+                _vk.DestroyPipeline(_device, _forwardPipelineStride8, null);
+                _forwardPipelineStride8 = default;
+            }
+            if (_forwardPipelineStride12.Handle != 0)
+            {
+                _vk.DestroyPipeline(_device, _forwardPipelineStride12, null);
+                _forwardPipelineStride12 = default;
+            }
+            // Destroy G-buffer pipelines to recreate
+            if (_pipelineStride8.Handle != 0)
+            {
+                _vk.DestroyPipeline(_device, _pipelineStride8, null);
+                _pipelineStride8 = default;
+            }
+            if (_pipelineStride12.Handle != 0)
+            {
+                _vk.DestroyPipeline(_device, _pipelineStride12, null);
+                _pipelineStride12 = default;
+            }
+            // Destroy G-buffer render pass to recreate with correct attachment layout
+            if (_gbufferRenderPass.Handle != 0)
+            {
+                _vk.DestroyRenderPass(_device, _gbufferRenderPass, null);
+                _gbufferRenderPass = default;
+            }
+        }
+    }
+
+    private bool _shadowResourcesNeedRecreation = false;
+
+    /// <summary>
+    /// Forces recreation of shadow resources when shadow settings change (resolution, quality, etc.)
+    /// </summary>
+    public void InvalidateShadowResources()
+    {
+        System.Console.WriteLine($"[VulkanViewportRenderer] InvalidateShadowResources() called. Current shadow map size: {_shadowMapSize}");
+        // Mark resources as needing recreation - actual recreation happens at the start of next Render()
+        _shadowResourcesNeedRecreation = true;
+        
+    }
+
+    private uint _currentShadowImageWidth = 0;
+    private uint _currentShadowImageHeight = 0;
+
+    private bool _useForwardShader = true;
+    private byte[]? _forwardVsSpirv;
+    private byte[]? _forwardPsSpirv;
+    private ShaderModule _forwardVsModule;
+    private ShaderModule _forwardPsModule;
+    private Pipeline _forwardPipelineStride8;
+    private Pipeline _forwardPipelineStride12;
+
     public void EnsureSize(uint width, uint height)
     {
         width = (uint)global::System.Math.Max(1, (int)width);
@@ -666,8 +858,10 @@ PSOut PSMain(VSOut input)
         CreateDepthTarget(_width, _height);
         CreateAoTarget(_width, _height);
         CreateAoBlurTarget(_width, _height);
-        CreateDepthPrepassRenderPassIfNeeded();
+        CreateGBufferTargets(_width, _height);
         CreateRenderPassIfNeeded();
+        CreateGBufferRenderPassIfNeeded();
+        CreateDepthPrepassRenderPassIfNeeded();
         CreateFramebuffer();
         EnsurePipelines();
     }
@@ -677,8 +871,20 @@ PSOut PSMain(VSOut input)
         if (_colorImage.Handle == 0)
             return;
 
+        // Check if shadow resources need recreation (requested from UI thread)
+        if (_shadowResourcesNeedRecreation)
+        {
+            
+            DestroyShadowPassResources();
+            DestroyShadowPlaceholderResources();
+            _shadowResourcesNeedRecreation = false;
+        }
+
         if (shadowSettings != null)
             SetShadowMapSize((uint)global::System.Math.Clamp(shadowSettings.ShadowMapResolution, 512, 8192));
+
+        // Ensure shadow resources are created (even if shadows disabled, we need placeholder)
+        EnsureShadowPassResources();
 
         EnsurePipelines();
 
@@ -715,9 +921,12 @@ PSOut PSMain(VSOut input)
         Vector4 splits = CalculateCascadeSplits(camera.NearPlane, shadowDistance);
         globals.CascadeSplits = splits;
 
-        bool shadowEnabledDir = (shadowSettings?.Enabled ?? true) && hasDirectional;
+        bool shadowSettingsEnabled = shadowSettings?.Enabled ?? true;
+        bool shadowEnabledDir = shadowSettingsEnabled && hasDirectional;
+        
         if (shadowEnabledDir)
         {
+            
             float orthoSize0;
             globals.LightViewProjection0 = ComputeDirectionalLightViewProjection(camera, lightDir, renderers, camera.NearPlane, splits.X, out orthoSize0);
             globals.LightViewProjection1 = ComputeDirectionalLightViewProjection(camera, lightDir, renderers, splits.X, splits.Y, out _);
@@ -763,7 +972,10 @@ PSOut PSMain(VSOut input)
         RecordClusterCullCompute(cmd, clusterX, clusterY, clusterZ);
 
         if (shadowEnabledDir)
+        {
+            EnsureShadowPipelines(); // Make sure shadow pipelines are created before recording
             RecordShadowPass(cmd, renderers);
+        }
         RecordSpotShadowPass(cmd, renderers);
         RecordPointShadowPass(cmd, renderers);
 
@@ -772,14 +984,63 @@ PSOut PSMain(VSOut input)
         RecordAoCompute(cmd);
         RecordAoBlurCompute(cmd);
 
+        if (EnableDeferredLighting)
+        {
+            RecordGBufferPass(cmd, renderers);
+            RecordDeferredLightingCompute(cmd);
+        }
+        else
+        {
+            RecordForwardPass(cmd, renderers, camera);
+        }
+
+        // Post-process compute passes (run after primary lighting)
+        if (EnableSsgi)
+            RecordSsgiCompute(cmd);
+
+        if (EnableSsr)
+            RecordSsrCompute(cmd);
+
+        if (EnableBloom)
+            RecordBloomCompute(cmd);
+
+        // Calculate camera velocity for motion blur
+        Vector3 cameraVelocity = Vector3.Zero;
+        if (_hasPrevCameraPosition)
+        {
+            cameraVelocity = camera.Position - _prevCameraPosition;
+        }
+        // Update globals with post-process parameters
+        globals.ShadowControl2 = new Vector4(VignetteIntensity, VignetteRadius, VignetteSmoothness, 0.0f);
+        void* mappedGlobals2 = null;
+        _vk.MapMemory(_device, _globalsMemory, 0, Vk.WholeSize, 0, &mappedGlobals2);
+        *(Globals*)mappedGlobals2 = globals;
+        _vk.UnmapMemory(_device, _globalsMemory);
+
+        if (EnableVignette)
+            RecordVignetteCompute(cmd);
+
+
+
+        UpdateTaaHistory(cmd);
+
+        _prevViewProjection = camera.ViewProjectionMatrix;
+        _hasPrevViewProjection = true;
+        _prevCameraPosition = camera.Position;
+        _hasPrevCameraPosition = true;
+    }
+
+    private void RecordForwardPass(CommandBuffer cmd, MeshRenderer[]? renderers, Camera camera)
+    {
+        if (_renderPass.Handle == 0 || _framebuffer.Handle == 0)
+            return;
+
         TransitionColor(cmd, ImageLayout.ColorAttachmentOptimal);
         TransitionDepth(cmd, ImageLayout.DepthStencilAttachmentOptimal);
 
         ClearValue* clears = stackalloc ClearValue[2];
-        clears[0] = new ClearValue();
-        clears[0].Color = new ClearColorValue(0.06f, 0.06f, 0.08f, 1.0f);
-        clears[1] = new ClearValue();
-        clears[1].DepthStencil = new ClearDepthStencilValue(0.0f, 0);
+        clears[0] = new ClearValue(); clears[0].Color = new ClearColorValue(0.06f, 0.06f, 0.08f, 1.0f);
+        clears[1] = new ClearValue(); clears[1].DepthStencil = new ClearDepthStencilValue(0.0f, 0);
 
         RenderPassBeginInfo rp = new()
         {
@@ -813,12 +1074,11 @@ PSOut PSMain(VSOut input)
                 if (!TryGetOrCreateMeshGpu(r.Mesh, out var mg))
                     continue;
 
-                Pipeline p = mg.StrideFloats == 12 ? _pipelineStride12 : _pipelineStride8;
+                Pipeline p = mg.StrideFloats == 12 ? _forwardPipelineStride12 : _forwardPipelineStride8;
                 if (p.Handle == 0)
                     continue;
 
                 _vk.CmdBindPipeline(cmd, PipelineBindPoint.Graphics, p);
-
                 _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _pipelineLayout, 0, 1, &ds, 0, null);
 
                 VkBuffer vb = mg.VertexBuffer;
@@ -828,9 +1088,6 @@ PSOut PSMain(VSOut input)
                 PushConstants pc = new();
                 pc.Model = r.Transform.WorldMatrix;
                 pc.BaseColor = r.Material?.BaseColor ?? Vector4.One;
-                Vector3 currWorldPos = r.Transform.WorldPosition;
-                Vector3 prevWorldPos = _prevRendererWorldPos.TryGetValue(r, out var prevPos) ? prevPos : currWorldPos;
-                pc._pad0 = currWorldPos - prevWorldPos;
                 float metallic = r.Material?.Metallic ?? 0.0f;
                 float roughness = r.Material?.Roughness ?? 0.62f;
                 float reflectance = r.Material?.Reflectance ?? 0.5f;
@@ -844,26 +1101,278 @@ PSOut PSMain(VSOut input)
                     _vk.CmdDrawIndexed(cmd, mg.IndexCount, 1, 0, 0, 0);
                 }
                 else
-                {
                     _vk.CmdDraw(cmd, mg.VertexCount, 1, 0, 0);
-                }
-
-                _prevRendererWorldPos[r] = currWorldPos;
             }
         }
 
-        DrawGizmo(cmd, camera);
+        _vk.CmdEndRenderPass(cmd);
+        // Forward render pass FinalLayout = ShaderReadOnlyOptimal for color, DepthStencilAttachmentOptimal for depth
+        _colorLayout = ImageLayout.ShaderReadOnlyOptimal;
+        _depthLayout = ImageLayout.DepthStencilAttachmentOptimal;
+    }
+
+    private void RecordGBufferPass(CommandBuffer cmd, MeshRenderer[]? renderers)
+    {
+        if (_gbufferRenderPass.Handle == 0 || _gbufferFramebuffer.Handle == 0)
+            return;
+
+        // Transition G-buffer images to color attachment layout
+        TransitionGBufferNormal(cmd, ImageLayout.ColorAttachmentOptimal);
+        TransitionGBufferAlbedo(cmd, ImageLayout.ColorAttachmentOptimal);
+        TransitionGBufferPbr(cmd, ImageLayout.ColorAttachmentOptimal);
+        TransitionDepth(cmd, ImageLayout.DepthStencilAttachmentOptimal);
+
+        ClearValue* clears = stackalloc ClearValue[4];
+        clears[0] = new ClearValue(); clears[0].Color = new ClearColorValue(0, 0, 0, 1);
+        clears[1] = new ClearValue(); clears[1].Color = new ClearColorValue(0, 0, 0, 1);
+        clears[2] = new ClearValue(); clears[2].Color = new ClearColorValue(0, 0, 0, 1);
+        clears[3] = new ClearValue(); clears[3].DepthStencil = new ClearDepthStencilValue(0.0f, 0);
+
+        RenderPassBeginInfo rp = new()
+        {
+            SType = StructureType.RenderPassBeginInfo,
+            RenderPass = _gbufferRenderPass,
+            Framebuffer = _gbufferFramebuffer,
+            RenderArea = new Rect2D(new Offset2D(0, 0), new Extent2D(_width, _height)),
+            ClearValueCount = 4,
+            PClearValues = clears
+        };
+
+        _vk.CmdBeginRenderPass(cmd, &rp, SubpassContents.Inline);
+
+        Viewport vp = new(0f, 0f, _width, _height, 0f, 1f);
+        _vk.CmdSetViewport(cmd, 0, 1, &vp);
+        Rect2D sc = new(new Offset2D(0, 0), new Extent2D(_width, _height));
+        _vk.CmdSetScissor(cmd, 0, 1, &sc);
+
+        DescriptorSet ds = _descriptorSet;
+        if (renderers != null)
+        {
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                var r = renderers[i];
+                if (r == null || !r.Enabled || r.GameObject?.Active != true) continue;
+                if (r.Transform == null || r.Mesh == null) continue;
+                if (!TryGetOrCreateMeshGpu(r.Mesh, out var mg)) continue;
+
+                Pipeline p = mg.StrideFloats == 12 ? _pipelineStride12 : _pipelineStride8;
+                if (p.Handle == 0) continue;
+
+                _vk.CmdBindPipeline(cmd, PipelineBindPoint.Graphics, p);
+                _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Graphics, _pipelineLayout, 0, 1, &ds, 0, null);
+
+                VkBuffer vb = mg.VertexBuffer;
+                ulong vbOffset = 0;
+                _vk.CmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
+
+                PushConstants pc = new();
+                pc.Model = r.Transform.WorldMatrix;
+                pc.BaseColor = r.Material?.BaseColor ?? Vector4.One;
+                float metallic = r.Material?.Metallic ?? 0.0f;
+                float roughness = r.Material?.Roughness ?? 0.62f;
+                float reflectance = r.Material?.Reflectance ?? 0.5f;
+                float occlusion = r.Material?.Occlusion ?? 1.0f;
+                pc.PbrParams = new Vector4(metallic, roughness, reflectance, occlusion);
+                _vk.CmdPushConstants(cmd, _pipelineLayout, ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit, 0, (uint)sizeof(PushConstants), &pc);
+
+                if (mg.HasIndex)
+                {
+                    _vk.CmdBindIndexBuffer(cmd, mg.IndexBuffer, 0, IndexType.Uint32);
+                    _vk.CmdDrawIndexed(cmd, mg.IndexCount, 1, 0, 0, 0);
+                }
+                else
+                    _vk.CmdDraw(cmd, mg.VertexCount, 1, 0, 0);
+            }
+        }
 
         _vk.CmdEndRenderPass(cmd);
+        // GBuffer render pass: FinalLayout = ShaderReadOnlyOptimal for all 3 G-buffers, depth stays AttachmentOptimal
+        _gbufferNormalLayout = ImageLayout.ShaderReadOnlyOptimal;
+        _gbufferAlbedoLayout = ImageLayout.ShaderReadOnlyOptimal;
+        _gbufferPbrLayout    = ImageLayout.ShaderReadOnlyOptimal;
+        _depthLayout = ImageLayout.DepthStencilAttachmentOptimal;
+    }
 
-        // Renderpass finalLayout transitions color to ShaderReadOnlyOptimal.
-        _colorLayout = ImageLayout.ShaderReadOnlyOptimal;
+    private void RecordDeferredLightingCompute(CommandBuffer cmd)
+    {
+        if (_deferredLightingPipeline.Handle == 0)
+            return;
 
-        // TAA foundation: persist current frame color into temporal history.
-        UpdateTaaHistory(cmd);
+        // Transition G-buffer textures to shader read-only for sampling
+        TransitionGBufferNormal(cmd, ImageLayout.ShaderReadOnlyOptimal);
+        TransitionGBufferAlbedo(cmd, ImageLayout.ShaderReadOnlyOptimal);
+        TransitionGBufferPbr(cmd, ImageLayout.ShaderReadOnlyOptimal);
+        TransitionDepth(cmd, ImageLayout.DepthStencilReadOnlyOptimal);
 
-        _prevViewProjection = camera.ViewProjectionMatrix;
-        _hasPrevViewProjection = true;
+        // Transition color output to general for compute shader write
+        TransitionColor(cmd, ImageLayout.General);
+
+        UpdateDeferredLightingDescriptors();
+
+        _vk.CmdBindPipeline(cmd, PipelineBindPoint.Compute, _deferredLightingPipeline);
+        DescriptorSet ds = _deferredDescriptorSet;
+        _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Compute, _deferredLightingPipelineLayout, 0, 1, &ds, 0, null);
+
+        uint gx = (_width + 7) / 8;
+        uint gy = (_height + 7) / 8;
+        _vk.CmdDispatch(cmd, gx, gy, 1);
+
+        // Transition to shader read for potential TAA/history copy
+        TransitionColor(cmd, ImageLayout.ShaderReadOnlyOptimal);
+    }
+
+    private void RecordSsgiCompute(CommandBuffer cmd)
+    {
+        if (_ssgiCsSpirv == null) return;
+        EnsureSsgiPipeline();
+        if (_ssgiPipeline.Handle == 0) return;
+
+        // Needs G-buffer normals and depth in shader-read
+        TransitionGBufferNormal(cmd, ImageLayout.ShaderReadOnlyOptimal);
+        TransitionGBufferAlbedo(cmd, ImageLayout.ShaderReadOnlyOptimal);
+        TransitionDepth(cmd, ImageLayout.DepthStencilReadOnlyOptimal);
+        // SSGI writes directly into the color output additively
+        TransitionColor(cmd, ImageLayout.General);
+
+        DescriptorSet ds = _deferredDescriptorSet;
+        _vk.CmdBindPipeline(cmd, PipelineBindPoint.Compute, _ssgiPipeline);
+        _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Compute, _ssgiPipelineLayout, 0, 1, &ds, 0, null);
+        uint gx = (_width + 7) / 8; uint gy = (_height + 7) / 8;
+        _vk.CmdDispatch(cmd, gx, gy, 1);
+        TransitionColor(cmd, ImageLayout.ShaderReadOnlyOptimal);
+    }
+
+    private void RecordSsrCompute(CommandBuffer cmd)
+    {
+        if (_ssrCsSpirv == null) return;
+        EnsureSsrPipeline();
+        if (_ssrPipeline.Handle == 0) return;
+
+        TransitionGBufferNormal(cmd, ImageLayout.ShaderReadOnlyOptimal);
+        TransitionGBufferPbr(cmd, ImageLayout.ShaderReadOnlyOptimal);
+        TransitionDepth(cmd, ImageLayout.DepthStencilReadOnlyOptimal);
+        TransitionColor(cmd, ImageLayout.General);
+
+        DescriptorSet ds = _deferredDescriptorSet;
+        _vk.CmdBindPipeline(cmd, PipelineBindPoint.Compute, _ssrPipeline);
+        _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Compute, _ssrPipelineLayout, 0, 1, &ds, 0, null);
+        uint gx = (_width + 7) / 8; uint gy = (_height + 7) / 8;
+        _vk.CmdDispatch(cmd, gx, gy, 1);
+        TransitionColor(cmd, ImageLayout.ShaderReadOnlyOptimal);
+    }
+
+    private void RecordBloomCompute(CommandBuffer cmd)
+    {
+        if (_bloomDownCsSpirv == null) return;
+        EnsureBloomPipelines();
+        if (_bloomDownPipeline.Handle == 0) return;
+
+        // Bloom: read from color (as texture), add bloom, write back to color
+        // Need General layout for RWTexture2D write
+        TransitionColor(cmd, ImageLayout.General);
+
+        DescriptorSet ds = _deferredDescriptorSet;
+
+        _vk.CmdBindPipeline(cmd, PipelineBindPoint.Compute, _bloomDownPipeline);
+        _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Compute, _bloomDownPipelineLayout, 0, 1, &ds, 0, null);
+        uint gx = (_width + 7) / 8; uint gy = (_height + 7) / 8;
+        _vk.CmdDispatch(cmd, gx, gy, 1);
+
+        TransitionColor(cmd, ImageLayout.ShaderReadOnlyOptimal);
+    }
+
+    private void RecordVignetteCompute(CommandBuffer cmd)
+    {
+        if (_vignetteCsSpirv == null) return;
+        EnsureVignettePipeline();
+        if (_vignettePipeline.Handle == 0) return;
+
+        TransitionColor(cmd, ImageLayout.General);
+
+        DescriptorSet ds = _deferredDescriptorSet;
+        _vk.CmdBindPipeline(cmd, PipelineBindPoint.Compute, _vignettePipeline);
+        _vk.CmdBindDescriptorSets(cmd, PipelineBindPoint.Compute, _vignettePipelineLayout, 0, 1, &ds, 0, null);
+        uint gx = (_width + 7) / 8; uint gy = (_height + 7) / 8;
+        _vk.CmdDispatch(cmd, gx, gy, 1);
+
+        TransitionColor(cmd, ImageLayout.ShaderReadOnlyOptimal);
+    }
+
+    private void EnsureVignettePipeline()
+    {
+        if (_vignettePipeline.Handle != 0) return;
+        CompileShadersIfNeeded();
+        EnsureDescriptorResources();
+        if (_vignetteCsSpirv == null) return;
+        if (_vignetteCsModule.Handle == 0) _vignetteCsModule = CreateShaderModule(_vignetteCsSpirv);
+        if (_vignettePipelineLayout.Handle == 0)
+        {
+            DescriptorSetLayout setLayout = _deferredDescriptorSetLayout;
+            PipelineLayoutCreateInfo pli = new() { SType = StructureType.PipelineLayoutCreateInfo, SetLayoutCount = 1, PSetLayouts = &setLayout };
+            _vk.CreatePipelineLayout(_device, &pli, null, out _vignettePipelineLayout);
+        }
+        byte* entry = stackalloc byte[7] { (byte)'C', (byte)'S', (byte)'M', (byte)'a', (byte)'i', (byte)'n', 0 };
+        PipelineShaderStageCreateInfo stage = new() { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.ComputeBit, Module = _vignetteCsModule, PName = entry };
+        ComputePipelineCreateInfo ci = new() { SType = StructureType.ComputePipelineCreateInfo, Stage = stage, Layout = _vignettePipelineLayout };
+        _vk.CreateComputePipelines(_device, default, 1, &ci, null, out _vignettePipeline);
+    }
+
+    private void EnsureSsgiPipeline()
+    {
+        if (_ssgiPipeline.Handle != 0) return;
+        CompileShadersIfNeeded();
+        EnsureDescriptorResources();
+        if (_ssgiCsSpirv == null) return;
+        if (_ssgiCsModule.Handle == 0) _ssgiCsModule = CreateShaderModule(_ssgiCsSpirv);
+        if (_ssgiPipelineLayout.Handle == 0)
+        {
+            DescriptorSetLayout setLayout = _deferredDescriptorSetLayout;
+            PipelineLayoutCreateInfo pli = new() { SType = StructureType.PipelineLayoutCreateInfo, SetLayoutCount = 1, PSetLayouts = &setLayout };
+            _vk.CreatePipelineLayout(_device, &pli, null, out _ssgiPipelineLayout);
+        }
+        byte* entry = stackalloc byte[7] { (byte)'C', (byte)'S', (byte)'M', (byte)'a', (byte)'i', (byte)'n', 0 };
+        PipelineShaderStageCreateInfo stage = new() { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.ComputeBit, Module = _ssgiCsModule, PName = entry };
+        ComputePipelineCreateInfo ci = new() { SType = StructureType.ComputePipelineCreateInfo, Stage = stage, Layout = _ssgiPipelineLayout };
+        _vk.CreateComputePipelines(_device, default, 1, &ci, null, out _ssgiPipeline);
+    }
+
+    private void EnsureSsrPipeline()
+    {
+        if (_ssrPipeline.Handle != 0) return;
+        CompileShadersIfNeeded();
+        EnsureDescriptorResources();
+        if (_ssrCsSpirv == null) return;
+        if (_ssrCsModule.Handle == 0) _ssrCsModule = CreateShaderModule(_ssrCsSpirv);
+        if (_ssrPipelineLayout.Handle == 0)
+        {
+            DescriptorSetLayout setLayout = _deferredDescriptorSetLayout;
+            PipelineLayoutCreateInfo pli = new() { SType = StructureType.PipelineLayoutCreateInfo, SetLayoutCount = 1, PSetLayouts = &setLayout };
+            _vk.CreatePipelineLayout(_device, &pli, null, out _ssrPipelineLayout);
+        }
+        byte* entry = stackalloc byte[7] { (byte)'C', (byte)'S', (byte)'M', (byte)'a', (byte)'i', (byte)'n', 0 };
+        PipelineShaderStageCreateInfo stage = new() { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.ComputeBit, Module = _ssrCsModule, PName = entry };
+        ComputePipelineCreateInfo ci = new() { SType = StructureType.ComputePipelineCreateInfo, Stage = stage, Layout = _ssrPipelineLayout };
+        _vk.CreateComputePipelines(_device, default, 1, &ci, null, out _ssrPipeline);
+    }
+
+    private void EnsureBloomPipelines()
+    {
+        if (_bloomDownPipeline.Handle != 0) return;
+        CompileShadersIfNeeded();
+        EnsureDescriptorResources();
+        if (_bloomDownCsSpirv == null) return;
+        
+        if (_bloomDownCsModule.Handle == 0) _bloomDownCsModule = CreateShaderModule(_bloomDownCsSpirv);
+        if (_bloomDownPipelineLayout.Handle == 0)
+        {
+            DescriptorSetLayout setLayout = _deferredDescriptorSetLayout;
+            PipelineLayoutCreateInfo pli = new() { SType = StructureType.PipelineLayoutCreateInfo, SetLayoutCount = 1, PSetLayouts = &setLayout };
+            _vk.CreatePipelineLayout(_device, &pli, null, out _bloomDownPipelineLayout);
+        }
+        byte* entry = stackalloc byte[7] { (byte)'C', (byte)'S', (byte)'M', (byte)'a', (byte)'i', (byte)'n', 0 };
+        PipelineShaderStageCreateInfo stage = new() { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.ComputeBit, Module = _bloomDownCsModule, PName = entry };
+        ComputePipelineCreateInfo ci = new() { SType = StructureType.ComputePipelineCreateInfo, Stage = stage, Layout = _bloomDownPipelineLayout };
+        _vk.CreateComputePipelines(_device, default, 1, &ci, null, out _bloomDownPipeline);
     }
 
     private void RecordAoCompute(CommandBuffer cmd)
@@ -1036,6 +1545,54 @@ PSOut PSMain(VSOut input)
         _vk.UpdateDescriptorSets(_device, 2, writes, 0, null);
     }
 
+    private void UpdateDeferredLightingDescriptors()
+    {
+        if (_deferredDescriptorSet.Handle == 0)
+            return;
+
+        DescriptorBufferInfo globalsInfo      = new() { Buffer = _globalsBuffer,       Offset = 0, Range = (ulong)sizeof(Globals) };
+        DescriptorBufferInfo lightsInfo       = new() { Buffer = _lightsBuffer,         Offset = 0, Range = _lightsBufferSize };
+        DescriptorBufferInfo clustersInfo     = new() { Buffer = _clustersBuffer,       Offset = 0, Range = _clustersBufferSize };
+        DescriptorBufferInfo lightIdxInfo     = new() { Buffer = _lightIndicesBuffer,   Offset = 0, Range = _lightIndicesBufferSize };
+        DescriptorBufferInfo spotMatInfo      = new() { Buffer = _spotShadowMatricesBuffer,  Offset = 0, Range = _spotShadowMatricesBufferSize };
+        DescriptorBufferInfo pointMatInfo     = new() { Buffer = _pointShadowMatricesBuffer, Offset = 0, Range = _pointShadowMatricesBufferSize };
+
+        DescriptorImageInfo gNormalInfo   = new() { ImageView = _gbufferNormalView, ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        DescriptorImageInfo gAlbedoInfo   = new() { ImageView = _gbufferAlbedoView, ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        DescriptorImageInfo gPbrInfo      = new() { ImageView = _gbufferPbrView,    ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        DescriptorImageInfo shadowInfo    = new() { ImageView = _shadowView,        ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        DescriptorImageInfo spotInfo      = new() { ImageView = _spotShadowView,    ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        DescriptorImageInfo pointInfo     = new() { ImageView = _pointShadowView,   ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        DescriptorImageInfo aoInfo        = new() { ImageView = _aoBlurView,        ImageLayout = ImageLayout.ShaderReadOnlyOptimal };
+        DescriptorImageInfo depthInfo     = new() { ImageView = _depthView,         ImageLayout = ImageLayout.DepthStencilReadOnlyOptimal };
+        DescriptorImageInfo colorOutInfo  = new() { ImageView = _colorView,         ImageLayout = ImageLayout.General };
+
+        DescriptorImageInfo rawSampInfo = new() { Sampler = _shadowSamplerRaw };
+        DescriptorImageInfo linSampInfo = new() { Sampler = _aoSampler };
+        DescriptorImageInfo cmpSampInfo = new() { Sampler = _shadowSampler };
+
+        WriteDescriptorSet* w = stackalloc WriteDescriptorSet[18];
+        w[0]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 0,  DescriptorCount = 1, DescriptorType = DescriptorType.UniformBuffer,  PBufferInfo = &globalsInfo };
+        w[1]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 1,  DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &gNormalInfo };
+        w[2]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 2,  DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &gAlbedoInfo };
+        w[3]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 3,  DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &gPbrInfo };
+        w[4]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 4,  DescriptorCount = 1, DescriptorType = DescriptorType.StorageBuffer,  PBufferInfo = &lightsInfo };
+        w[5]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 5,  DescriptorCount = 1, DescriptorType = DescriptorType.StorageBuffer,  PBufferInfo = &clustersInfo };
+        w[6]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 6,  DescriptorCount = 1, DescriptorType = DescriptorType.StorageBuffer,  PBufferInfo = &lightIdxInfo };
+        w[7]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 7,  DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &shadowInfo };
+        w[8]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 8,  DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &spotInfo };
+        w[9]  = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 9,  DescriptorCount = 1, DescriptorType = DescriptorType.Sampler,        PImageInfo  = &rawSampInfo };
+        w[10] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 10, DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &pointInfo };
+        w[11] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 11, DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &aoInfo };
+        w[12] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 12, DescriptorCount = 1, DescriptorType = DescriptorType.Sampler,        PImageInfo  = &linSampInfo };
+        w[13] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 13, DescriptorCount = 1, DescriptorType = DescriptorType.StorageImage,   PImageInfo  = &colorOutInfo };
+        w[14] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 14, DescriptorCount = 1, DescriptorType = DescriptorType.SampledImage,   PImageInfo  = &depthInfo };
+        w[15] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 15, DescriptorCount = 1, DescriptorType = DescriptorType.Sampler,        PImageInfo  = &cmpSampInfo };
+        w[16] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 16, DescriptorCount = 1, DescriptorType = DescriptorType.StorageBuffer,  PBufferInfo = &spotMatInfo };
+        w[17] = new WriteDescriptorSet { SType = StructureType.WriteDescriptorSet, DstSet = _deferredDescriptorSet, DstBinding = 17, DescriptorCount = 1, DescriptorType = DescriptorType.StorageBuffer,  PBufferInfo = &pointMatInfo };
+        _vk.UpdateDescriptorSets(_device, 18, w, 0, null);
+    }
+
     private void UpdateTaaHistory(CommandBuffer cmd)
     {
         if (_colorImage.Handle == 0 || _taaHistoryImage.Handle == 0)
@@ -1146,6 +1703,8 @@ PSOut PSMain(VSOut input)
         }
 
         _vk.CmdEndRenderPass(cmd);
+        // Depth prepass FinalLayout = DepthStencilAttachmentOptimal
+        _depthLayout = ImageLayout.DepthStencilAttachmentOptimal;
     }
 
     public void Dispose()
@@ -1434,6 +1993,7 @@ PSOut PSMain(VSOut input)
 
     private void DestroyShadowPassResources()
     {
+        
         if (_shadowPipelineStride8.Handle != 0)
         {
             _vk.DestroyPipeline(_device, _shadowPipelineStride8, null);
@@ -1468,6 +2028,7 @@ PSOut PSMain(VSOut input)
             _vk.DestroyRenderPass(_device, _shadowRenderPass, null);
             _shadowRenderPass = default;
         }
+        
     }
 
     private void DestroyDescriptorResources()
@@ -1571,6 +2132,11 @@ PSOut PSMain(VSOut input)
 
     private void DestroyShadowPlaceholderResources()
     {
+        
+        // Reset size tracking so resources will be recreated with correct size
+        _currentShadowImageWidth = 0;
+        _currentShadowImageHeight = 0;
+        
         for (int i = 0; i < _shadowLayerViews.Length; i++)
         {
             if (_shadowLayerViews[i].Handle != 0)
@@ -1893,11 +2459,32 @@ PSOut PSMain(VSOut input)
 
         DestroyAoResources();
 
+        // G-Buffer resources
+        if (_gbufferNormalView.Handle != 0) { _vk.DestroyImageView(_device, _gbufferNormalView, null); _gbufferNormalView = default; }
+        if (_gbufferNormalImage.Handle != 0) { _vk.DestroyImage(_device, _gbufferNormalImage, null); _gbufferNormalImage = default; }
+        if (_gbufferNormalMemory.Handle != 0) { _vk.FreeMemory(_device, _gbufferNormalMemory, null); _gbufferNormalMemory = default; }
+
+        if (_gbufferAlbedoView.Handle != 0) { _vk.DestroyImageView(_device, _gbufferAlbedoView, null); _gbufferAlbedoView = default; }
+        if (_gbufferAlbedoImage.Handle != 0) { _vk.DestroyImage(_device, _gbufferAlbedoImage, null); _gbufferAlbedoImage = default; }
+        if (_gbufferAlbedoMemory.Handle != 0) { _vk.FreeMemory(_device, _gbufferAlbedoMemory, null); _gbufferAlbedoMemory = default; }
+
+        if (_gbufferPbrView.Handle != 0) { _vk.DestroyImageView(_device, _gbufferPbrView, null); _gbufferPbrView = default; }
+        if (_gbufferPbrImage.Handle != 0) { _vk.DestroyImage(_device, _gbufferPbrImage, null); _gbufferPbrImage = default; }
+        if (_gbufferPbrMemory.Handle != 0) { _vk.FreeMemory(_device, _gbufferPbrMemory, null); _gbufferPbrMemory = default; }
+
+        if (_ssgiView.Handle != 0) { _vk.DestroyImageView(_device, _ssgiView, null); _ssgiView = default; }
+        if (_ssgiImage.Handle != 0) { _vk.DestroyImage(_device, _ssgiImage, null); _ssgiImage = default; }
+        if (_ssgiMemory.Handle != 0) { _vk.FreeMemory(_device, _ssgiMemory, null); _ssgiMemory = default; }
+
+        if (_gbufferRenderPass.Handle != 0) { _vk.DestroyRenderPass(_device, _gbufferRenderPass, null); _gbufferRenderPass = default; }
+        if (_gbufferFramebuffer.Handle != 0) { _vk.DestroyFramebuffer(_device, _gbufferFramebuffer, null); _gbufferFramebuffer = default; }
+
         _colorLayout = ImageLayout.Undefined;
         _taaHistoryLayout = ImageLayout.Undefined;
         _taaHistoryValid = false;
         _taaFrameIndex = 0;
         _hasPrevViewProjection = false;
+        _hasPrevCameraPosition = false;
         _depthLayout = ImageLayout.Undefined;
     }
 
@@ -1977,7 +2564,7 @@ PSOut PSMain(VSOut input)
             Format = _format,
             Tiling = ImageTiling.Optimal,
             InitialLayout = ImageLayout.Undefined,
-            Usage = ImageUsageFlags.SampledBit | ImageUsageFlags.TransferDstBit | ImageUsageFlags.TransferSrcBit,
+            Usage = ImageUsageFlags.SampledBit | ImageUsageFlags.TransferDstBit | ImageUsageFlags.TransferSrcBit | ImageUsageFlags.ColorAttachmentBit | ImageUsageFlags.StorageBit,
             Samples = SampleCountFlags.Count1Bit,
             SharingMode = SharingMode.Exclusive
         };
@@ -2243,14 +2830,91 @@ PSOut PSMain(VSOut input)
         _aoBlurLayout = ImageLayout.Undefined;
     }
 
+    private void CreateGBufferTargets(uint width, uint height)
+    {
+        // G-Buffer Normal (R16G16B16A16Sfloat for precision)
+        CreateGBufferImage(width, height, Format.R16G16B16A16Sfloat, ref _gbufferNormalImage, ref _gbufferNormalMemory, ref _gbufferNormalView, ref _gbufferNormalLayout, "gbufferNormal");
+        
+        // G-Buffer Albedo (R8G8B8A8Unorm)
+        CreateGBufferImage(width, height, Format.R8G8B8A8Unorm, ref _gbufferAlbedoImage, ref _gbufferAlbedoMemory, ref _gbufferAlbedoView, ref _gbufferAlbedoLayout, "gbufferAlbedo");
+        
+        // G-Buffer PBR: R=Metallic, G=Roughness, B=Occlusion, A=unused
+        CreateGBufferImage(width, height, Format.R8G8B8A8Unorm, ref _gbufferPbrImage, ref _gbufferPbrMemory, ref _gbufferPbrView, ref _gbufferPbrLayout, "gbufferPbr");
+
+        // SSGI Radiance (R16G16B16A16Sfloat)
+        CreateGBufferImage(width, height, Format.R16G16B16A16Sfloat, ref _ssgiImage, ref _ssgiMemory, ref _ssgiView, ref _ssgiLayout, "ssgi");
+    }
+
+    private void CreateGBufferImage(uint width, uint height, Format format, ref Image image, ref DeviceMemory memory, ref ImageView view, ref ImageLayout layout, string name)
+    {
+        if (view.Handle != 0)
+        {
+            _vk.DestroyImageView(_device, view, null);
+            view = default;
+        }
+        if (image.Handle != 0)
+        {
+            _vk.DestroyImage(_device, image, null);
+            image = default;
+        }
+        if (memory.Handle != 0)
+        {
+            _vk.FreeMemory(_device, memory, null);
+            memory = default;
+        }
+
+        ImageCreateInfo imageInfo = new()
+        {
+            SType = StructureType.ImageCreateInfo,
+            ImageType = ImageType.Type2D,
+            Extent = new Extent3D(width, height, 1),
+            MipLevels = 1,
+            ArrayLayers = 1,
+            Format = format,
+            Tiling = ImageTiling.Optimal,
+            InitialLayout = ImageLayout.Undefined,
+            Usage = ImageUsageFlags.ColorAttachmentBit | ImageUsageFlags.SampledBit | ImageUsageFlags.StorageBit | ImageUsageFlags.TransferDstBit | ImageUsageFlags.TransferSrcBit,
+            Samples = SampleCountFlags.Count1Bit,
+            SharingMode = SharingMode.Exclusive
+        };
+
+        if (_vk.CreateImage(_device, &imageInfo, null, out image) != Result.Success)
+            throw new InvalidOperationException($"vkCreateImage({name}) failed.");
+
+        _vk.GetImageMemoryRequirements(_device, image, out var memReq);
+        MemoryAllocateInfo allocInfo = new()
+        {
+            SType = StructureType.MemoryAllocateInfo,
+            AllocationSize = memReq.Size,
+            MemoryTypeIndex = FindMemoryType(memReq.MemoryTypeBits, MemoryPropertyFlags.DeviceLocalBit)
+        };
+
+        if (_vk.AllocateMemory(_device, &allocInfo, null, out memory) != Result.Success)
+            throw new InvalidOperationException($"vkAllocateMemory({name}) failed.");
+
+        _vk.BindImageMemory(_device, image, memory, 0);
+
+        ImageViewCreateInfo viewInfo = new()
+        {
+            SType = StructureType.ImageViewCreateInfo,
+            Image = image,
+            ViewType = ImageViewType.Type2D,
+            Format = format,
+            SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1)
+        };
+
+        if (_vk.CreateImageView(_device, &viewInfo, null, out view) != Result.Success)
+            throw new InvalidOperationException($"vkCreateImageView({name}) failed.");
+
+        layout = ImageLayout.Undefined;
+    }
+
     private void CreateRenderPassIfNeeded()
     {
         if (_renderPass.Handle != 0)
             return;
 
-        AttachmentDescription* attachments = stackalloc AttachmentDescription[2];
-
-        attachments[0] = new AttachmentDescription
+        AttachmentDescription attachColor = new()
         {
             Format = _format,
             Samples = SampleCountFlags.Count1Bit,
@@ -2262,7 +2926,7 @@ PSOut PSMain(VSOut input)
             FinalLayout = ImageLayout.ShaderReadOnlyOptimal
         };
 
-        attachments[1] = new AttachmentDescription
+        AttachmentDescription attachDepth = new()
         {
             Format = _depthFormat,
             Samples = SampleCountFlags.Count1Bit,
@@ -2273,6 +2937,8 @@ PSOut PSMain(VSOut input)
             InitialLayout = ImageLayout.DepthStencilAttachmentOptimal,
             FinalLayout = ImageLayout.DepthStencilAttachmentOptimal
         };
+
+        AttachmentDescription[] allAttachments = new AttachmentDescription[] { attachColor, attachDepth };
 
         AttachmentReference colorRef = new(0, ImageLayout.ColorAttachmentOptimal);
         AttachmentReference depthRef = new(1, ImageLayout.DepthStencilAttachmentOptimal);
@@ -2295,19 +2961,22 @@ PSOut PSMain(VSOut input)
             DstAccessMask = AccessFlags.ColorAttachmentWriteBit | AccessFlags.DepthStencilAttachmentWriteBit
         };
 
-        RenderPassCreateInfo rp = new()
+        fixed (AttachmentDescription* attachmentsPtr = allAttachments)
         {
-            SType = StructureType.RenderPassCreateInfo,
-            AttachmentCount = 2,
-            PAttachments = attachments,
-            SubpassCount = 1,
-            PSubpasses = &subpass,
-            DependencyCount = 1,
-            PDependencies = &dep
-        };
+            RenderPassCreateInfo rp = new()
+            {
+                SType = StructureType.RenderPassCreateInfo,
+                AttachmentCount = 2,
+                PAttachments = attachmentsPtr,
+                SubpassCount = 1,
+                PSubpasses = &subpass,
+                DependencyCount = 1,
+                PDependencies = &dep
+            };
 
-        if (_vk.CreateRenderPass(_device, &rp, null, out _renderPass) != Result.Success)
-            throw new InvalidOperationException("vkCreateRenderPass(viewport) failed.");
+            if (_vk.CreateRenderPass(_device, &rp, null, out _renderPass) != Result.Success)
+                throw new InvalidOperationException("vkCreateRenderPass(viewport) failed.");
+        }
     }
 
     private void CreateDepthPrepassRenderPassIfNeeded()
@@ -2347,6 +3016,104 @@ PSOut PSMain(VSOut input)
 
         if (_vk.CreateRenderPass(_device, &rp, null, out _depthPrepassRenderPass) != Result.Success)
             throw new InvalidOperationException("vkCreateRenderPass(depth prepass) failed.");
+    }
+
+    private void CreateGBufferRenderPassIfNeeded()
+    {
+        if (_gbufferRenderPass.Handle != 0)
+            return;
+
+        // G-Buffer: 4 color attachments (Normal, Albedo, PBR, MotionVectors) + Depth
+        AttachmentDescription attach0 = new()
+        {
+            Format = Format.R16G16B16A16Sfloat,
+            Samples = SampleCountFlags.Count1Bit,
+            LoadOp = AttachmentLoadOp.Clear,
+            StoreOp = AttachmentStoreOp.Store,
+            StencilLoadOp = AttachmentLoadOp.DontCare,
+            StencilStoreOp = AttachmentStoreOp.DontCare,
+            InitialLayout = ImageLayout.ColorAttachmentOptimal,
+            FinalLayout = ImageLayout.ShaderReadOnlyOptimal
+        };
+
+        AttachmentDescription attach1 = new()
+        {
+            Format = Format.R8G8B8A8Unorm,
+            Samples = SampleCountFlags.Count1Bit,
+            LoadOp = AttachmentLoadOp.Clear,
+            StoreOp = AttachmentStoreOp.Store,
+            StencilLoadOp = AttachmentLoadOp.DontCare,
+            StencilStoreOp = AttachmentStoreOp.DontCare,
+            InitialLayout = ImageLayout.ColorAttachmentOptimal,
+            FinalLayout = ImageLayout.ShaderReadOnlyOptimal
+        };
+
+        AttachmentDescription attach2 = new()
+        {
+            Format = Format.R8G8B8A8Unorm,
+            Samples = SampleCountFlags.Count1Bit,
+            LoadOp = AttachmentLoadOp.Clear,
+            StoreOp = AttachmentStoreOp.Store,
+            StencilLoadOp = AttachmentLoadOp.DontCare,
+            StencilStoreOp = AttachmentStoreOp.DontCare,
+            InitialLayout = ImageLayout.ColorAttachmentOptimal,
+            FinalLayout = ImageLayout.ShaderReadOnlyOptimal
+        };
+
+        AttachmentDescription attachDepth = new()
+        {
+            Format = _depthFormat,
+            Samples = SampleCountFlags.Count1Bit,
+            LoadOp = AttachmentLoadOp.Clear,
+            StoreOp = AttachmentStoreOp.Store,
+            StencilLoadOp = AttachmentLoadOp.DontCare,
+            StencilStoreOp = AttachmentStoreOp.DontCare,
+            InitialLayout = ImageLayout.DepthStencilAttachmentOptimal,
+            FinalLayout = ImageLayout.DepthStencilAttachmentOptimal
+        };
+
+        AttachmentDescription[] allAttachments = new AttachmentDescription[] { attach0, attach1, attach2, attachDepth };
+
+        AttachmentReference* gBufferRefs = stackalloc AttachmentReference[3];
+        gBufferRefs[0] = new AttachmentReference(0, ImageLayout.ColorAttachmentOptimal);
+        gBufferRefs[1] = new AttachmentReference(1, ImageLayout.ColorAttachmentOptimal);
+        gBufferRefs[2] = new AttachmentReference(2, ImageLayout.ColorAttachmentOptimal);
+        AttachmentReference depthRef = new(3, ImageLayout.DepthStencilAttachmentOptimal);
+
+        SubpassDescription subpass = new()
+        {
+            PipelineBindPoint = PipelineBindPoint.Graphics,
+            ColorAttachmentCount = 3,
+            PColorAttachments = gBufferRefs,
+            PDepthStencilAttachment = &depthRef
+        };
+
+        SubpassDependency dep = new()
+        {
+            SrcSubpass = Vk.SubpassExternal,
+            DstSubpass = 0,
+            SrcStageMask = PipelineStageFlags.FragmentShaderBit,
+            DstStageMask = PipelineStageFlags.ColorAttachmentOutputBit | PipelineStageFlags.EarlyFragmentTestsBit,
+            SrcAccessMask = AccessFlags.ShaderReadBit,
+            DstAccessMask = AccessFlags.ColorAttachmentWriteBit | AccessFlags.DepthStencilAttachmentWriteBit
+        };
+
+        fixed (AttachmentDescription* attachmentsPtr = allAttachments)
+        {
+            RenderPassCreateInfo rp = new()
+            {
+                SType = StructureType.RenderPassCreateInfo,
+                AttachmentCount = 4,
+                PAttachments = attachmentsPtr,
+                SubpassCount = 1,
+                PSubpasses = &subpass,
+                DependencyCount = 1,
+                PDependencies = &dep
+            };
+
+            if (_vk.CreateRenderPass(_device, &rp, null, out _gbufferRenderPass) != Result.Success)
+                throw new InvalidOperationException("vkCreateRenderPass(gbuffer) failed.");
+        }
     }
 
     private void CreateFramebuffer()
@@ -2395,12 +3162,73 @@ PSOut PSMain(VSOut input)
         };
         if (_vk.CreateFramebuffer(_device, &depthFb, null, out _depthPrepassFramebuffer) != Result.Success)
             throw new InvalidOperationException("vkCreateFramebuffer(depth prepass) failed.");
+
+        // G-Buffer Framebuffer
+        if (_gbufferFramebuffer.Handle != 0)
+        {
+            _vk.DestroyFramebuffer(_device, _gbufferFramebuffer, null);
+            _gbufferFramebuffer = default;
+        }
+
+        ImageView* gbufferAt = stackalloc ImageView[4];
+        gbufferAt[0] = _gbufferNormalView;
+        gbufferAt[1] = _gbufferAlbedoView;
+        gbufferAt[2] = _gbufferPbrView;
+        gbufferAt[3] = _depthView;
+
+        FramebufferCreateInfo gbufferFb = new()
+        {
+            SType = StructureType.FramebufferCreateInfo,
+            RenderPass = _gbufferRenderPass,
+            AttachmentCount = 4,
+            PAttachments = gbufferAt,
+            Width = _width,
+            Height = _height,
+            Layers = 1
+        };
+        if (_vk.CreateFramebuffer(_device, &gbufferFb, null, out _gbufferFramebuffer) != Result.Success)
+            throw new InvalidOperationException("vkCreateFramebuffer(gbuffer) failed.");
+    }
+
+    private void CreateGBufferFramebufferIfNeeded()
+    {
+        if (_gbufferFramebuffer.Handle != 0)
+            return;
+        if (_gbufferRenderPass.Handle == 0)
+            return;
+        if (_gbufferNormalView.Handle == 0 || _gbufferAlbedoView.Handle == 0 || _gbufferPbrView.Handle == 0 || _depthView.Handle == 0)
+            return;
+
+        ImageView* gbufferAt = stackalloc ImageView[4];
+        gbufferAt[0] = _gbufferNormalView;
+        gbufferAt[1] = _gbufferAlbedoView;
+        gbufferAt[2] = _gbufferPbrView;
+        gbufferAt[3] = _depthView;
+
+        FramebufferCreateInfo gbufferFb = new()
+        {
+            SType = StructureType.FramebufferCreateInfo,
+            RenderPass = _gbufferRenderPass,
+            AttachmentCount = 4,
+            PAttachments = gbufferAt,
+            Width = _width,
+            Height = _height,
+            Layers = 1
+        };
+        if (_vk.CreateFramebuffer(_device, &gbufferFb, null, out _gbufferFramebuffer) != Result.Success)
+            throw new InvalidOperationException("vkCreateFramebuffer(gbuffer) failed.");
     }
 
     private void EnsurePipelines()
     {
-        if (_pipelineLayout.Handle != 0 && _pipelineStride8.Handle != 0 && _pipelineStride12.Handle != 0 &&
-            _depthPrepassPipelineStride8.Handle != 0 && _depthPrepassPipelineStride12.Handle != 0)
+        bool depthReady = _depthPrepassPipelineStride8.Handle != 0 && _depthPrepassPipelineStride12.Handle != 0;
+        bool forwardReady = _forwardPipelineStride8.Handle != 0 && _forwardPipelineStride12.Handle != 0;
+        bool gbufferReady = _pipelineStride8.Handle != 0 && _pipelineStride12.Handle != 0;
+        bool deferredReady = _deferredLightingPipeline.Handle != 0;
+
+        bool allReady = _pipelineLayout.Handle != 0 && depthReady;
+        allReady &= _useForwardShader ? forwardReady : (gbufferReady && deferredReady);
+        if (allReady)
             return;
 
         CompileShadersIfNeeded();
@@ -2411,23 +3239,296 @@ PSOut PSMain(VSOut input)
         EnsureShadowPipelines();
 
         EnsureSpotShadowPassResources();
-        // NOTE: disabled until Slang->SPIRV spot shadow VS entrypoint issue is fixed on MoltenVK.
-        // EnsureSpotShadowPipelines();
-
         EnsurePointShadowPassResources();
-        // NOTE: disabled until Slang->SPIRV point shadow VS entrypoint issue is fixed on MoltenVK.
-        // EnsurePointShadowPipelines();
 
-        if (_pipelineStride8.Handle == 0)
-            _pipelineStride8 = CreatePipelineForStride(8);
-        if (_pipelineStride12.Handle == 0)
-            _pipelineStride12 = CreatePipelineForStride(12);
+        if (_useForwardShader)
+        {
+            if (_forwardPipelineStride8.Handle == 0)
+                _forwardPipelineStride8 = CreateForwardPipelineForStride(8);
+            if (_forwardPipelineStride12.Handle == 0)
+                _forwardPipelineStride12 = CreateForwardPipelineForStride(12);
+        }
+        else
+        {
+            // Ensure G-buffer render pass and framebuffer are created for deferred mode
+            CreateGBufferRenderPassIfNeeded();
+            CreateGBufferFramebufferIfNeeded();
+            if (_pipelineStride8.Handle == 0)
+                _pipelineStride8 = CreateGBufferPipelineForStride(8);
+            if (_pipelineStride12.Handle == 0)
+                _pipelineStride12 = CreateGBufferPipelineForStride(12);
+        }
+
         if (_depthPrepassPipelineStride8.Handle == 0)
             _depthPrepassPipelineStride8 = CreateDepthPrepassPipelineForStride(8);
         if (_depthPrepassPipelineStride12.Handle == 0)
             _depthPrepassPipelineStride12 = CreateDepthPrepassPipelineForStride(12);
 
         EnsureAoPipeline();
+
+        if (!_useForwardShader)
+            EnsureDeferredLightingPipeline();
+    }
+
+    private Pipeline CreateGBufferPipelineForStride(int strideFloats)
+    {
+        CreateShaderModulesIfNeeded();
+
+        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("VSMain");
+        var entry2 = Silk.NET.Core.Native.SilkMarshal.StringToPtr("PSMain");
+        try
+        {
+            PipelineShaderStageCreateInfo* stages = stackalloc PipelineShaderStageCreateInfo[2];
+            stages[0] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.VertexBit, Module = _vsModule, PName = (byte*)entry };
+            stages[1] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.FragmentBit, Module = _psModule, PName = (byte*)entry2 };
+
+            VertexInputBindingDescription binding = new()
+            {
+                Binding = 0,
+                Stride = (uint)(strideFloats * 4),
+                InputRate = VertexInputRate.Vertex
+            };
+
+            int attrCount = strideFloats == 12 ? 4 : 3;
+            VertexInputAttributeDescription* attrs = stackalloc VertexInputAttributeDescription[attrCount];
+            attrs[0] = new VertexInputAttributeDescription(0, 0, Format.R32G32B32Sfloat, 0);
+            attrs[1] = new VertexInputAttributeDescription(1, 0, Format.R32G32B32Sfloat, 12);
+            attrs[2] = new VertexInputAttributeDescription(2, 0, Format.R32G32Sfloat, 24);
+            if (attrCount == 4)
+                attrs[3] = new VertexInputAttributeDescription(3, 0, Format.R32G32B32A32Sfloat, 32);
+
+            PipelineVertexInputStateCreateInfo vi = new()
+            {
+                SType = StructureType.PipelineVertexInputStateCreateInfo,
+                VertexBindingDescriptionCount = 1,
+                PVertexBindingDescriptions = &binding,
+                VertexAttributeDescriptionCount = (uint)attrCount,
+                PVertexAttributeDescriptions = attrs
+            };
+
+            PipelineInputAssemblyStateCreateInfo ia = new()
+            {
+                SType = StructureType.PipelineInputAssemblyStateCreateInfo,
+                Topology = PrimitiveTopology.TriangleList
+            };
+
+            PipelineViewportStateCreateInfo vp = new()
+            {
+                SType = StructureType.PipelineViewportStateCreateInfo,
+                ViewportCount = 1,
+                ScissorCount = 1
+            };
+
+            PipelineRasterizationStateCreateInfo rs = new()
+            {
+                SType = StructureType.PipelineRasterizationStateCreateInfo,
+                PolygonMode = PolygonMode.Fill,
+                CullMode = CullModeFlags.None,
+                FrontFace = FrontFace.Clockwise,
+                LineWidth = 1.0f
+            };
+
+            PipelineMultisampleStateCreateInfo ms = new()
+            {
+                SType = StructureType.PipelineMultisampleStateCreateInfo,
+                RasterizationSamples = SampleCountFlags.Count1Bit
+            };
+
+            PipelineDepthStencilStateCreateInfo ds = new()
+            {
+                SType = StructureType.PipelineDepthStencilStateCreateInfo,
+                DepthTestEnable = true,
+                DepthWriteEnable = true,
+                DepthCompareOp = CompareOp.GreaterOrEqual
+            };
+
+            // G-Buffer has 3 color attachments (Normal, Albedo, PBR)
+            PipelineColorBlendAttachmentState* cbAtts = stackalloc PipelineColorBlendAttachmentState[3];
+            for (int i = 0; i < 3; i++)
+            {
+                cbAtts[i] = new PipelineColorBlendAttachmentState
+                {
+                    BlendEnable = false,
+                    ColorWriteMask = ColorComponentFlags.RBit | ColorComponentFlags.GBit | ColorComponentFlags.BBit | ColorComponentFlags.ABit
+                };
+            }
+
+            PipelineColorBlendStateCreateInfo cb = new()
+            {
+                SType = StructureType.PipelineColorBlendStateCreateInfo,
+                AttachmentCount = 3,
+                PAttachments = cbAtts
+            };
+
+            DynamicState* dyn = stackalloc DynamicState[2];
+            dyn[0] = DynamicState.Viewport;
+            dyn[1] = DynamicState.Scissor;
+            PipelineDynamicStateCreateInfo dynInfo = new()
+            {
+                SType = StructureType.PipelineDynamicStateCreateInfo,
+                DynamicStateCount = 2,
+                PDynamicStates = dyn
+            };
+
+            GraphicsPipelineCreateInfo gp = new()
+            {
+                SType = StructureType.GraphicsPipelineCreateInfo,
+                StageCount = 2,
+                PStages = stages,
+                PVertexInputState = &vi,
+                PInputAssemblyState = &ia,
+                PViewportState = &vp,
+                PRasterizationState = &rs,
+                PMultisampleState = &ms,
+                PDepthStencilState = &ds,
+                PColorBlendState = &cb,
+                PDynamicState = &dynInfo,
+                Layout = _pipelineLayout,
+                RenderPass = _gbufferRenderPass,
+                Subpass = 0
+            };
+
+            Pipeline p;
+            if (_vk.CreateGraphicsPipelines(_device, default, 1, &gp, null, out p) != Result.Success)
+                throw new InvalidOperationException("vkCreateGraphicsPipelines(gbuffer) failed.");
+            return p;
+        }
+        finally
+        {
+            Silk.NET.Core.Native.SilkMarshal.Free((nint)entry);
+            Silk.NET.Core.Native.SilkMarshal.Free((nint)entry2);
+        }
+    }
+
+    private Pipeline CreateForwardPipelineForStride(int strideFloats)
+    {
+        if (_forwardVsSpirv == null || _forwardPsSpirv == null)
+            throw new InvalidOperationException("Forward shader not compiled.");
+
+        if (_forwardVsModule.Handle == 0)
+            _forwardVsModule = CreateShaderModule(_forwardVsSpirv);
+        if (_forwardPsModule.Handle == 0)
+            _forwardPsModule = CreateShaderModule(_forwardPsSpirv);
+
+        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("VSMain");
+        var entry2 = Silk.NET.Core.Native.SilkMarshal.StringToPtr("PSMain");
+        try
+        {
+            PipelineShaderStageCreateInfo* stages = stackalloc PipelineShaderStageCreateInfo[2];
+            stages[0] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.VertexBit, Module = _forwardVsModule, PName = (byte*)entry };
+            stages[1] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.FragmentBit, Module = _forwardPsModule, PName = (byte*)entry2 };
+
+            VertexInputBindingDescription binding = new()
+            {
+                Binding = 0,
+                Stride = (uint)(strideFloats * 4),
+                InputRate = VertexInputRate.Vertex
+            };
+
+            int attrCount = strideFloats == 12 ? 4 : 3;
+            VertexInputAttributeDescription* attrs = stackalloc VertexInputAttributeDescription[attrCount];
+            attrs[0] = new VertexInputAttributeDescription(0, 0, Format.R32G32B32Sfloat, 0);
+            attrs[1] = new VertexInputAttributeDescription(1, 0, Format.R32G32B32Sfloat, 12);
+            attrs[2] = new VertexInputAttributeDescription(2, 0, Format.R32G32Sfloat, 24);
+            if (attrCount == 4)
+                attrs[3] = new VertexInputAttributeDescription(3, 0, Format.R32G32B32A32Sfloat, 32);
+
+            PipelineVertexInputStateCreateInfo vi = new()
+            {
+                SType = StructureType.PipelineVertexInputStateCreateInfo,
+                VertexBindingDescriptionCount = 1,
+                PVertexBindingDescriptions = &binding,
+                VertexAttributeDescriptionCount = (uint)attrCount,
+                PVertexAttributeDescriptions = attrs
+            };
+
+            PipelineInputAssemblyStateCreateInfo ia = new()
+            {
+                SType = StructureType.PipelineInputAssemblyStateCreateInfo,
+                Topology = PrimitiveTopology.TriangleList
+            };
+
+            PipelineViewportStateCreateInfo vp = new()
+            {
+                SType = StructureType.PipelineViewportStateCreateInfo,
+                ViewportCount = 1,
+                ScissorCount = 1
+            };
+
+            PipelineRasterizationStateCreateInfo rs = new()
+            {
+                SType = StructureType.PipelineRasterizationStateCreateInfo,
+                PolygonMode = PolygonMode.Fill,
+                CullMode = CullModeFlags.None,
+                FrontFace = FrontFace.Clockwise,
+                LineWidth = 1.0f
+            };
+
+            PipelineMultisampleStateCreateInfo ms = new()
+            {
+                SType = StructureType.PipelineMultisampleStateCreateInfo,
+                RasterizationSamples = SampleCountFlags.Count1Bit
+            };
+
+            PipelineDepthStencilStateCreateInfo ds = new()
+            {
+                SType = StructureType.PipelineDepthStencilStateCreateInfo,
+                DepthTestEnable = true,
+                DepthWriteEnable = true,
+                DepthCompareOp = CompareOp.GreaterOrEqual
+            };
+
+            PipelineColorBlendAttachmentState cbAtt = new()
+            {
+                BlendEnable = false,
+                ColorWriteMask = ColorComponentFlags.RBit | ColorComponentFlags.GBit | ColorComponentFlags.BBit | ColorComponentFlags.ABit
+            };
+
+            PipelineColorBlendStateCreateInfo cb = new()
+            {
+                SType = StructureType.PipelineColorBlendStateCreateInfo,
+                AttachmentCount = 1,
+                PAttachments = &cbAtt
+            };
+
+            DynamicState* dyn = stackalloc DynamicState[2];
+            dyn[0] = DynamicState.Viewport;
+            dyn[1] = DynamicState.Scissor;
+            PipelineDynamicStateCreateInfo dynInfo = new()
+            {
+                SType = StructureType.PipelineDynamicStateCreateInfo,
+                DynamicStateCount = 2,
+                PDynamicStates = dyn
+            };
+
+            GraphicsPipelineCreateInfo gp = new()
+            {
+                SType = StructureType.GraphicsPipelineCreateInfo,
+                StageCount = 2,
+                PStages = stages,
+                PVertexInputState = &vi,
+                PInputAssemblyState = &ia,
+                PViewportState = &vp,
+                PRasterizationState = &rs,
+                PMultisampleState = &ms,
+                PDepthStencilState = &ds,
+                PColorBlendState = &cb,
+                PDynamicState = &dynInfo,
+                Layout = _pipelineLayout,
+                RenderPass = _renderPass,
+                Subpass = 0
+            };
+
+            Pipeline p;
+            if (_vk.CreateGraphicsPipelines(_device, default, 1, &gp, null, out p) != Result.Success)
+                throw new InvalidOperationException("vkCreateGraphicsPipelines(forward) failed.");
+            return p;
+        }
+        finally
+        {
+            Silk.NET.Core.Native.SilkMarshal.Free((nint)entry);
+            Silk.NET.Core.Native.SilkMarshal.Free((nint)entry2);
+        }
     }
 
     private static Vector4 CalculateCascadeSplits(float nearPlane, float farPlane)
@@ -2566,20 +3667,6 @@ PSOut PSMain(VSOut input)
         float padding = global::System.Math.Max(orthoSize * 0.15f, 10.0f);
         orthoSize += padding * 2.0f;
 
-        float texelSize = orthoSize / _shadowMapSize;
-
-        float centerX = (minX + maxX) * 0.5f;
-        float centerY = (minY + maxY) * 0.5f;
-
-        minX = (float)global::System.Math.Floor((centerX - orthoSize * 0.5f) / texelSize) * texelSize;
-        minY = (float)global::System.Math.Floor((centerY - orthoSize * 0.5f) / texelSize) * texelSize;
-        maxX = (float)global::System.Math.Ceiling((centerX + orthoSize * 0.5f) / texelSize) * texelSize;
-        maxY = (float)global::System.Math.Ceiling((centerY + orthoSize * 0.5f) / texelSize) * texelSize;
-
-        orthoWidth = maxX - minX;
-        orthoHeight = maxY - minY;
-        orthoSize = global::System.Math.Max(orthoWidth, orthoHeight);
-
         float zRange = maxZ - minZ;
         float zPadding = global::System.Math.Max(zRange * 0.25f, 120.0f);
         float orthoNear = minZ - zPadding;
@@ -2592,12 +3679,22 @@ PSOut PSMain(VSOut input)
             orthoFar = zCenter + 100.0f;
         }
 
-        Vector4 snappedCenter4 = lightView.Inverse() * new Vector4((minX + maxX) * 0.5f, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f, 1.0f);
-        Vector3 snappedCenter = new Vector3(snappedCenter4.X, snappedCenter4.Y, snappedCenter4.Z);
-        lightView = Matrix4.CreateLookAt(snappedCenter, snappedCenter + dir, up);
+        // Snap the light-space center to shadow texel grid to prevent shadow shimmer.
+        // Keep the VIEW fixed (same lightView), only adjust the ortho offset.
+        float texelSize = orthoSize / _shadowMapSize;
+        float centerX = (float)global::System.Math.Floor(((minX + maxX) * 0.5f) / texelSize) * texelSize;
+        float centerY = (float)global::System.Math.Floor(((minY + maxY) * 0.5f) / texelSize) * texelSize;
 
-        Matrix4 proj = Matrix4.CreateOrthographic(orthoSize, orthoSize, orthoNear, orthoFar);
-        return proj * lightView;
+        float halfSize = orthoSize * 0.5f;
+
+        // Build a translation-adjusted view that snaps the ortho center
+        // without moving the light camera in world space (prevents shadows following camera)
+        Matrix4 snapOffset = Matrix4.CreateTranslation(new Vector3(-centerX, -centerY, 0.0f));
+        Matrix4 adjustedView = snapOffset * lightView;
+
+        // Vulkan-correct ortho: Z in [0,1] to match shadow sampler LessOrEqual + clear=1.0
+        Matrix4 proj = Matrix4.CreateOrthographicVulkan(orthoSize, orthoSize, orthoNear, orthoFar);
+        return proj * adjustedView;
     }
 
     private void SetShadowMapSize(uint size)
@@ -2606,6 +3703,7 @@ PSOut PSMain(VSOut input)
         if (_shadowMapSize == size)
             return;
 
+        
         _shadowMapSize = size;
         DestroyShadowPassResources();
         DestroyShadowPlaceholderResources();
@@ -2619,8 +3717,16 @@ PSOut PSMain(VSOut input)
         for (int i = 0; i < _shadowFramebuffers.Length; i++)
             hasAllFramebuffers &= _shadowFramebuffers[i].Handle != 0;
 
-        if (_shadowRenderPass.Handle != 0 && hasAllFramebuffers)
+        bool hasPipelines = _shadowPipelineStride8.Handle != 0 && _shadowPipelineStride12.Handle != 0 && _shadowPipelineLayout.Handle != 0;
+
+        
+
+        if (_shadowRenderPass.Handle != 0 && hasAllFramebuffers && hasPipelines)
+        {
+            
             return;
+        }
+        
 
         for (int i = 0; i < _shadowFramebuffers.Length; i++)
         {
@@ -2704,9 +3810,14 @@ PSOut PSMain(VSOut input)
 
     private void EnsureShadowPipelines()
     {
+        
         if (_shadowPipelineLayout.Handle != 0 && _shadowPipelineStride8.Handle != 0 && _shadowPipelineStride12.Handle != 0)
+        {
+            
             return;
+        }
 
+        
         CompileShadowShaderIfNeeded();
         CreateShadowPipelineLayoutIfNeeded();
 
@@ -2714,6 +3825,7 @@ PSOut PSMain(VSOut input)
             _shadowPipelineStride8 = CreateShadowPipelineForStride(8);
         if (_shadowPipelineStride12.Handle == 0)
             _shadowPipelineStride12 = CreateShadowPipelineForStride(12);
+        
     }
 
     private void CompileShadowShaderIfNeeded()
@@ -2725,6 +3837,7 @@ PSOut PSMain(VSOut input)
 cbuffer Globals : register(b0)
 {
     float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
     float4x4 gView;
     float4x4 gLightViewProjection0;
     float4x4 gLightViewProjection1;
@@ -2791,7 +3904,7 @@ VSOut main(VSIn input)
         
         // Log diagnostics for debugging
         if (!string.IsNullOrEmpty(vs.Diagnostics))
-            System.Console.WriteLine($"[ShadowShader] VS Diagnostics: {vs.Diagnostics}");
+            
         
         if (vs.Binary.Length == 0)
             throw new InvalidOperationException($"ViewportRenderer Shadow VS compile failed: {vs.Diagnostics}");
@@ -2822,6 +3935,7 @@ VSOut main(VSIn input)
 cbuffer Globals : register(b0)
 {
     float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
     float4x4 gView;
     float4x4 gLightViewProjection0;
     float4x4 gLightViewProjection1;
@@ -3164,8 +4278,8 @@ PSOut PSMain(VSOut input)
                 CullMode = CullModeFlags.None,
                 FrontFace = FrontFace.CounterClockwise,
                 DepthBiasEnable = true,
-                DepthBiasConstantFactor = 1.25f,
-                DepthBiasSlopeFactor = 1.75f,
+                DepthBiasConstantFactor = 2.0f,
+                DepthBiasSlopeFactor = 3.0f,
                 LineWidth = 1.0f
             };
 
@@ -3232,16 +4346,28 @@ PSOut PSMain(VSOut input)
 
     private void RecordShadowPass(CommandBuffer cmd, MeshRenderer[]? renderers)
     {
+        
         if (_shadowImage.Handle == 0 || _shadowView.Handle == 0 || _shadowRenderPass.Handle == 0)
+        {
+            
             return;
+        }
         if (_shadowPipelineLayout.Handle == 0 || _shadowPipelineStride8.Handle == 0 || _shadowPipelineStride12.Handle == 0)
+        {
+            
             return;
+        }
 
         bool hasAllFramebuffers = true;
         for (int i = 0; i < _shadowFramebuffers.Length; i++)
             hasAllFramebuffers &= _shadowFramebuffers[i].Handle != 0;
         if (!hasAllFramebuffers)
+        {
+            
             return;
+        }
+
+        
 
         TransitionShadow(cmd, ImageLayout.DepthStencilAttachmentOptimal);
 
@@ -3973,11 +5099,7 @@ VSOut VSMain(VSIn input)
     VSOut o;
     float4 posWS = mul(gPush.Model, float4(input.Position, 1.0));
     o.PositionCS = mul(gViewProjection, posWS);
-    // Temporal jitter in projection domain (sub-pixel NDC shift).
-    float framePhase = gShadowControl2.z;
-    float2 jitter01 = frac(float2(framePhase * 0.754877666, framePhase * 0.569840291));
-    float2 jitterNdc = (jitter01 - 0.5) * 2.0 * gScreenParams.zw;
-    o.PositionCS.xy += jitterNdc * o.PositionCS.w;
+    // TAA jitter disabled (no accumulation pass implemented yet)
     // Keep VS normal transform simple; robust correction happens in PS via geometric fallback.
     o.NormalWS = normalize(mul((float3x3)gPush.Model, input.Normal));
     o.PositionWS = posWS;
@@ -4008,7 +5130,7 @@ float SampleShadowCascade(float4 posWS, float3 normalWS, uint cascade)
 
     float3 L = normalize(-gLightDirection.xyz);
     float ndotl = saturate(dot(normalWS, L));
-    float bias = max(0.0002, 0.0015 * (1.0 - ndotl));
+    float bias = max(0.001, 0.005 * (1.0 - ndotl));
     depth = saturate(depth - bias);
 
     float texel = gShadowParams.w;
@@ -4148,10 +5270,18 @@ uint ComputeClusterIndex(float4 posWS, float4 positionCS)
     return (slice * clusterY + tileY) * clusterX + tileX;
 }
 
-float4 PSMain(VSOut input) : SV_Target
+struct PSOut
 {
+    float4 Normal : SV_Target0;
+    float4 Albedo : SV_Target1;
+    float4 Pbr : SV_Target2;
+};
+
+PSOut PSMain(VSOut input)
+{
+    PSOut o;
+
     float3 baseColor = saturate(gPush.BaseColor.rgb);
-    // Material-driven PBR parameters (UE-like defaults for missing values).
     float metallic = saturate(gPush.PbrParams.x);
     float roughness = saturate(gPush.PbrParams.y);
     roughness = (roughness <= 0.001) ? 0.62 : roughness;
@@ -4163,8 +5293,6 @@ float4 PSMain(VSOut input) : SV_Target
     float3 camWS = gCameraPosition.xyz;
     float3 V = normalize(camWS - input.PositionWS.xyz);
 
-    // Robust normal: align mesh normal to geometric normal hemisphere to avoid
-    // flipped lighting on mirrored scales / inconsistent imported normals.
     float3 Nmesh = normalize(input.NormalWS);
     float3 dpdx = ddx(input.PositionWS.xyz);
     float3 dpdy = ddy(input.PositionWS.xyz);
@@ -4174,163 +5302,15 @@ float4 PSMain(VSOut input) : SV_Target
     float useGeom = (dot(Nmesh, Nmesh) < 0.25) ? 1.0 : 0.0;
     float3 N = normalize(lerp(Nmesh, Ngeom, useGeom));
 
-    float dielectricF0 = 0.16 * reflectance * reflectance;
-    float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), baseColor, metallic);
-    float a = max(0.05, roughness * roughness);
-    float k = (roughness + 1.0);
-    k = (k * k) / 8.0;
+    o.Normal = float4(N * 0.5 + 0.5, 1.0);
+    o.Albedo = float4(baseColor, 1.0);
+    o.Pbr = float4(metallic, roughness, occlusion, 1.0);
 
-    float NdotV = saturate(dot(N, V));
-    float3 Lo = 0.0.xxx;
+    // Debug: uncomment to verify G-buffer output
+    // o.Albedo = float4(1.0, 0.0, 0.0, 1.0);  // Force red
+    // o.Pbr = float4(0.0, 0.5, 1.0, 1.0);     // Non-metal, medium rough
 
-    // Directional light is global/infinite (not positional).
-    {
-        float3 Ld = normalize(-gLightDirection.xyz);
-        float NdotLd = saturate(dot(N, Ld));
-        if (NdotLd > 1e-5)
-        {
-            float shadowDir = (gShadowParams.x > 0.5) ? SampleShadowWithBlend(input.PositionWS, N) : 1.0;
-            shadowDir = lerp(1.0, shadowDir, saturate(gShadowParams.y));
-
-            float3 Hd = normalize(V + Ld);
-            float NdotHd = saturate(dot(N, Hd));
-            float VdotHd = saturate(dot(V, Hd));
-
-            float3 Fd = FresnelSchlick(VdotHd, F0);
-            float Dd = DistributionGGX(NdotHd, a);
-            float Gd = GeometrySmith(NdotV, NdotLd, k);
-            float3 specD = (Dd * Gd * Fd) / max(4.0 * NdotV * NdotLd, 1e-6);
-            float3 kSd = Fd;
-            float3 kDd = (1.0 - kSd) * (1.0 - metallic);
-
-            float3 sunRadiance = 8.0.xxx;
-            Lo += (kDd * baseColor / 3.14159265 + specD) * sunRadiance * NdotLd * shadowDir;
-        }
-    }
-
-    uint clusterIndex = ComputeClusterIndex(input.PositionWS, input.PositionCS);
-    ClusterGpu cluster = gClusters[clusterIndex];
-
-    [loop] for (uint i = 0; i < cluster.Count; i++)
-    {
-        uint li = gLightIndices[cluster.Offset + i];
-        if (li >= gLightCount)
-            continue;
-
-        LightGpu light = gLights[li];
-        float type = light.PositionType.w;
-        if (type < 0.5)
-            continue; // directional handled as global light above
-        float3 radiance = light.ColorRange.rgb;
-        float3 L = 0.0.xxx;
-        float attenuation = 1.0;
-
-        if (type >= 0.5)
-        {
-            float3 lightPos = light.PositionType.xyz;
-            float3 toLight = lightPos - input.PositionWS.xyz;
-            float dist = length(toLight);
-            if (dist <= 1e-4)
-                continue;
-
-            L = toLight / dist;
-            float range = max(0.001, light.ColorRange.w);
-            float lin = saturate(1.0 - dist / range);
-            attenuation = lin * lin / (1.0 + dist * dist * 0.02);
-
-            if (type > 1.5)
-            {
-                float3 spotDir = normalize(light.DirectionSpot.xyz);
-                float cosAngle = dot(spotDir, normalize(-L));
-                float spotCos = light.DirectionSpot.w;
-                float spot = smoothstep(spotCos, min(1.0, spotCos + 0.08), cosAngle);
-                attenuation *= spot;
-            }
-        }
-
-        float NdotL = saturate(dot(N, L));
-        if (NdotL <= 1e-5 || attenuation <= 1e-5)
-            continue;
-
-        float shadow = 1.0;
-        if (type < 0.5 && gShadowParams.x > 0.5)
-        {
-            shadow = SampleShadowWithBlend(input.PositionWS, N);
-            shadow = lerp(1.0, shadow, saturate(gShadowParams.y));
-        }
-        else if (light.Shadow.x >= 0.0 && light.Shadow.y > 0.5)
-        {
-            uint shadowIndex = (uint)light.Shadow.x;
-            float texel = max(1e-5, light.Shadow.w);
-            if (type > 1.5)
-                shadow = SampleSpotShadow(input.PositionWS, N, L, shadowIndex, texel);
-            else
-                shadow = SamplePointShadow(input.PositionWS, N, light.PositionType.xyz, L, 0.0, shadowIndex, texel);
-        }
-
-        float3 H = normalize(V + L);
-        float NdotH = saturate(dot(N, H));
-        float VdotH = saturate(dot(V, H));
-
-        float3 F = FresnelSchlick(VdotH, F0);
-        float D = DistributionGGX(NdotH, a);
-        float G = GeometrySmith(NdotV, NdotL, k);
-
-        float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-6);
-        float3 kS = F;
-        float3 kD = (1.0 - kS) * (1.0 - metallic);
-        Lo += (kD * baseColor / 3.14159265 + spec) * radiance * NdotL * attenuation * shadow;
-    }
-
-    float2 uv = input.PositionCS.xy * gScreenParams.zw;
-    float aoTex = gAO.SampleLevel(gAOSampler, uv, 0).r;
-    float ao = aoTex * occlusion;
-
-    float3 ibl = (IBLDiffuse(N, baseColor, metallic) + IBLSpecular(N, V, roughness, F0)) * ao;
-    float3 color = ibl + Lo;
-
-    color *= 1.2;
-    color = TonemapACES(color);
-    color = pow(color, 1.0 / 2.2);
-
-    float taaBlend = saturate(gShadowControl2.w);
-    if (taaBlend > 1e-4)
-    {
-        float4 currClip = mul(gViewProjection, input.PositionWS);
-        float4 prevPosWS = float4(input.PositionWS.xyz - gPush._pad0, 1.0);
-        float4 prevClip = mul(gPrevViewProjection, prevPosWS);
-        float2 currNdc = currClip.xy / max(abs(currClip.w), 1e-6);
-        float2 prevNdc = prevClip.xy / max(abs(prevClip.w), 1e-6);
-        float2 velocity = (currNdc - prevNdc) * float2(0.5, -0.5);
-
-        float framePhase = gShadowControl2.z;
-        float2 jitter01 = frac(float2(framePhase * 0.754877666, framePhase * 0.569840291));
-        float2 historyUv = uv - velocity + (jitter01 - 0.5) * gScreenParams.zw;
-        historyUv = clamp(historyUv, gScreenParams.zw * 0.5, 1.0 - gScreenParams.zw * 0.5);
-
-        float3 history = gTaaHistory.SampleLevel(gAOSampler, historyUv, 0).rgb;
-
-        float velLen = length(velocity) * max(gScreenParams.x, gScreenParams.y);
-        // Edge/spec/motion-aware temporal weighting.
-        float nEdge = saturate((length(ddx(N)) + length(ddy(N))) * 0.6);
-        float specFactor = saturate(1.0 - roughness); // glossy surfaces ghost more
-        float motionRejection = saturate(1.0 - velLen * 0.08);
-        float lumaCurr = dot(color, float3(0.2126, 0.7152, 0.0722));
-        float lumaHist = dot(history, float3(0.2126, 0.7152, 0.0722));
-        float lumaDelta = abs(lumaCurr - lumaHist);
-        float historyConfidence = saturate(1.0 - lumaDelta * 4.0);
-        float temporalWeight = taaBlend * (1.0 - nEdge) * (1.0 - specFactor * 0.6) * motionRejection * historyConfidence;
-
-        // Neighborhood-like clamp around current shaded color.
-        float clampRadius = 0.05 + 0.18 * nEdge + 0.12 * specFactor + min(0.25, velLen * 0.02);
-        float3 hMin = color - clampRadius.xxx;
-        float3 hMax = color + clampRadius.xxx;
-        history = clamp(history, hMin, hMax);
-
-        color = lerp(color, history, saturate(temporalWeight));
-    }
-
-    return float4(color, 1.0);
+    return o;
 }
 """;
 
@@ -4348,12 +5328,344 @@ float4 PSMain(VSOut input) : SV_Target
         _vsSpirv = vs.Binary;
         _psSpirv = ps.Binary;
 
+        if (_useForwardShader && _forwardPsSpirv == null)
+        {
+            string forwardSrc = """
+struct VSOut
+{
+    float4 PositionCS : SV_Position;
+    float4 PositionWS : TEXCOORD0;
+    float3 NormalWS   : TEXCOORD1;
+    float2 UV         : TEXCOORD2;
+};
+
+// Push constants — must be a struct variable, not a cbuffer
+struct PushConstantsData
+{
+    float4x4 Model;
+    float4   BaseColor;
+    uint     CascadeIndex;
+    float3   _pushPad;
+    float4   PbrParams;
+};
+[[vk::push_constant]] PushConstantsData gPush;
+
+// binding 0 = UniformBuffer — must EXACTLY match C# Globals struct layout
+[[vk::binding(0, 0)]] cbuffer Globals : register(b0)
+{
+    float4x4 gViewProjection;      // 0
+    float4x4 gPrevViewProjection;  // 64
+    float4x4 gView;                // 128
+    float4x4 gLightViewProjection0;// 192
+    float4x4 gLightViewProjection1;// 256
+    float4x4 gLightViewProjection2;// 320
+    float4x4 gLightViewProjection3;// 384
+    float4 gCascadeSplits;         // 448
+    float4 gLightDirection;        // 464
+    float4 gShadowParams;          // 480
+    float4 gShadowControl;         // 496
+    float4 gShadowControl2;        // 512
+    float4 gScreenParams;          // 528
+    float4 gClusterParams;         // 544
+    float4 gClusterZParams;        // 560
+    uint   gLightCount;            // 576
+    float3 _pad1;                  // 580
+    uint   gFeatureFlags;          // 592
+    float3 _pad0;                  // 596
+    float4 gCameraPosition;        // 608
+};
+
+// Bindings match _descriptorSetLayout
+struct LightGpu   { float4 PositionType; float4 DirectionSpot; float4 ColorRange; float4 Shadow; };
+struct ClusterGpu { uint Offset; uint Count; };
+struct ShadowMatGpu { float4x4 VP; };
+
+[[vk::binding(1, 0)]]  Texture2DArray<float>           gShadowMap;
+[[vk::binding(2, 0)]]  SamplerComparisonState           gShadowCmpSampler;
+[[vk::binding(3, 0)]]  SamplerState                     gShadowRawSampler;
+[[vk::binding(4, 0)]]  StructuredBuffer<LightGpu>       gLights;
+[[vk::binding(5, 0)]]  StructuredBuffer<ClusterGpu>     gClusters;
+[[vk::binding(6, 0)]]  StructuredBuffer<uint>            gLightIndices;
+[[vk::binding(7, 0)]]  Texture2DArray<float>             gSpotShadowMap;
+[[vk::binding(8, 0)]]  StructuredBuffer<ShadowMatGpu>   gSpotShadowMatrices;
+[[vk::binding(9, 0)]]  Texture2DArray<float>             gPointShadowMap;
+[[vk::binding(10, 0)]] StructuredBuffer<ShadowMatGpu>   gPointShadowMatrices;
+[[vk::binding(11, 0)]] Texture2D<float>                  gAO;
+[[vk::binding(12, 0)]] SamplerState                      gLinearSampler;
+
+// ---- Vertex Shader ----
+VSOut VSMain(float3 Position : POSITION, float3 Normal : NORMAL, float2 UV : TEXCOORD)
+{
+    VSOut o;
+    float4 posWS    = mul(gPush.Model, float4(Position, 1.0));
+    o.PositionWS    = posWS;
+    o.PositionCS    = mul(gViewProjection, posWS);
+    // TAA jitter disabled (no accumulation pass implemented yet)
+    o.NormalWS      = normalize(mul((float3x3)gPush.Model, Normal));
+    o.UV            = UV;
+    return o;
+}
+
+// ---- PBR helpers ----
+static const float PI = 3.14159265;
+
+float3 FresnelSchlick(float cosT, float3 F0)
+{
+    float t = 1.0 - cosT;
+    float t5 = t * t * t * t * t;
+    return F0 + (1.0 - F0) * t5;
+}
+
+float3 FresnelSchlickRoughness(float cosT, float3 F0, float roughness)
+{
+    float t = 1.0 - cosT;
+    float t5 = t * t * t * t * t;
+    float3 Fmax = max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), F0);
+    return F0 + (Fmax - F0) * t5;
+}
+
+float DistGGX(float NdotH, float a)
+{
+    float a2 = a * a;
+    float d  = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-6);
+}
+
+float GeoSmith(float NdotV, float NdotL, float k)
+{
+    float gv = NdotV / max(NdotV * (1.0 - k) + k, 1e-6);
+    float gl = NdotL / max(NdotL * (1.0 - k) + k, 1e-6);
+    return gv * gl;
+}
+
+// ACES filmic tonemapper (Hill 2018)
+float3 TonemapACES(float3 x)
+{
+    float3 a = x * (2.51 * x + 0.03);
+    float3 b = x * (2.43 * x + 0.59) + 0.14;
+    return saturate(a / b);
+}
+
+// Procedural sky environment
+float3 EnvSky(float3 dir)
+{
+    float t   = saturate(dir.y * 0.5 + 0.5);
+    float3 zenith  = float3(0.05, 0.07, 0.13);
+    float3 horizon = float3(0.20, 0.22, 0.26);
+    float3 ground  = float3(0.06, 0.055, 0.05);
+    float3 sky     = lerp(horizon, zenith, smoothstep(0.30, 1.0, t));
+    return lerp(ground, sky, smoothstep(0.0, 0.05, t));
+}
+
+float3 IBLDiffuse(float3 N, float3 albedo, float metallic)
+{
+    return (1.0 - metallic) * albedo * EnvSky(N);
+}
+
+float3 IBLSpecular(float3 N, float3 V, float roughness, float3 F0)
+{
+    float3 R      = reflect(-V, N);
+    float3 pre    = EnvSky(R) * (1.0 - roughness * 0.6); // fake mip roughness
+    float NdotV   = saturate(dot(N, V));
+    float4 c0     = float4(-1.0, -0.0275, -0.572,  0.022);
+    float4 c1     = float4( 1.0,  0.0425,  1.04,  -0.04 );
+    float4 r      = roughness * c0 + c1;
+    float  a004   = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+    float2 brdf   = float2(-1.04 * a004 + r.z, 1.04 * a004 + r.w);
+    float3 F      = FresnelSchlickRoughness(NdotV, F0, roughness);
+    return pre * (F * brdf.x + brdf.y);
+}
+
+// ---- Shadow sampling ----
+float SampleCascade(float4 posWS, float3 N, uint cascade)
+{
+    float4x4 lvp = (cascade == 0u) ? gLightViewProjection0
+                 : (cascade == 1u) ? gLightViewProjection1
+                 : (cascade == 2u) ? gLightViewProjection2
+                 : gLightViewProjection3;
+    float4 sc = mul(lvp, posWS);
+    float  w  = max(sc.w, 1e-6);
+    float2 uv = sc.xy / w * 0.5 + 0.5;
+    float  d  = sc.z / w;
+    if (any(uv < 0.0) || any(uv > 1.0)) return 1.0;
+    float3 L    = normalize(-gLightDirection.xyz);
+    float  NdotL = saturate(dot(N, L));
+    float  bias = max(0.001, 0.005 * (1.0 - NdotL));
+    d = saturate(d - bias);
+    float texel = gShadowParams.w;
+    float sum = 0.0;
+    [unroll] for (int y = -2; y <= 2; y++)
+    [unroll] for (int x = -2; x <= 2; x++)
+        sum += gShadowMap.SampleCmpLevelZero(gShadowCmpSampler, float3(uv + float2(x, y) * texel, (float)cascade), d);
+    return sum / 25.0;
+}
+
+float SampleShadow(float4 posWS, float3 N)
+{
+    float4 vp = mul(gView, posWS);
+    float  vd = -vp.z;
+    uint  cas = 0u;
+    cas = (vd > gCascadeSplits.x) ? 1u : cas;
+    cas = (vd > gCascadeSplits.y) ? 2u : cas;
+    cas = (vd > gCascadeSplits.z) ? 3u : cas;
+    float s0 = SampleCascade(posWS, N, cas);
+    if (cas < 3u) {
+        float split = (cas == 0u) ? gCascadeSplits.x : (cas == 1u) ? gCascadeSplits.y : gCascadeSplits.z;
+        float prev  = (cas == 0u) ? gShadowControl2.x : (cas == 1u) ? gCascadeSplits.x : gCascadeSplits.y;
+        float rng   = max(split - prev, 1e-3);
+        float alpha = saturate((vd - (split - rng * 0.15)) / (rng * 0.15));
+        if (alpha > 0.001) s0 = lerp(s0, SampleCascade(posWS, N, cas + 1u), alpha);
+    }
+    return s0;
+}
+
+// ---- Cluster index ----
+uint ClusterIdx(float4 posWS, float4 posCS)
+{
+    uint cx  = (uint)max(1.0, gClusterParams.x);
+    uint cy  = (uint)max(1.0, gClusterParams.y);
+    uint cz  = (uint)max(1.0, gClusterParams.z);
+    float ts = max(1.0, gClusterParams.w);
+    uint tx  = (uint)clamp(floor(posCS.x / ts), 0.0, (float)(cx - 1));
+    uint ty  = (uint)clamp(floor(posCS.y / ts), 0.0, (float)(cy - 1));
+    float4 vp = mul(gView, posWS);
+    float vd  = max(-vp.z, 0.001);
+    float zn  = (log2(vd) - gClusterZParams.x) * gClusterZParams.y;
+    uint sl   = (uint)clamp(floor(zn * (float)cz), 0.0, (float)(cz - 1));
+    return (sl * cy + ty) * cx + tx;
+}
+
+// ---- Pixel Shader ----
+float4 PSMain(VSOut i) : SV_Target
+{
+    // Material parameters from push constants
+    float3 albedo     = saturate(gPush.BaseColor.rgb);
+    float  metallic   = saturate(gPush.PbrParams.x);
+    float  roughness  = max(0.04, saturate(gPush.PbrParams.y));
+    float  reflectance= (gPush.PbrParams.z <= 0.001) ? 0.5 : saturate(gPush.PbrParams.z);
+    float  occlusion  = (gPush.PbrParams.w <= 0.001) ? 1.0 : saturate(gPush.PbrParams.w);
+
+    // Normal (mesh + geometric fallback for reliability)
+    float3 Nm   = normalize(i.NormalWS);
+    float3 dpx  = ddx(i.PositionWS.xyz);
+    float3 dpy  = ddy(i.PositionWS.xyz);
+    float3 Ng   = normalize(cross(dpx, dpy));
+    if (dot(Nm, Ng) < 0.0) Nm = -Nm;
+    float3 N    = (dot(Nm, Nm) < 0.1) ? Ng : normalize(Nm);
+
+    float3 V    = normalize(gCameraPosition.xyz - i.PositionWS.xyz);
+    float  NdotV= saturate(dot(N, V));
+
+    // F0: dielectric uses reflectance, metal uses albedo
+    float3 F0   = lerp(0.16 * reflectance * reflectance * float3(1,1,1), albedo, metallic);
+    float  a    = roughness * roughness;
+    float  k    = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+
+    float3 Lo   = 0.0;
+
+    // ---- Directional sun light ----
+    {
+        float3 L   = normalize(-gLightDirection.xyz);
+        float NdotL= saturate(dot(N, L));
+        if (NdotL > 0.0)
+        {
+            float shadow = (gShadowParams.x > 0.5) ? SampleShadow(i.PositionWS, N) : 1.0;
+            shadow = lerp(1.0, shadow, gShadowParams.y);
+
+            float3 H    = normalize(V + L);
+            float3 F    = FresnelSchlick(saturate(dot(V, H)), F0);
+            float  D    = DistGGX(saturate(dot(N, H)), a);
+            float  G    = GeoSmith(NdotV, NdotL, k);
+            float3 spec = D * G * F / max(4.0 * NdotV * NdotL, 1e-5);
+            float3 kd   = (1.0 - F) * (1.0 - metallic);
+
+            float3 sun  = float3(10.0, 9.8, 9.2); // warm sun color, slightly brighter
+            Lo += (kd * albedo / PI + spec) * sun * NdotL * shadow;
+        }
+    }
+
+    // ---- Clustered point / spot lights ----
+    {
+        uint ci   = ClusterIdx(i.PositionWS, i.PositionCS);
+        ClusterGpu cl = gClusters[ci];
+        [loop] for (uint li = 0; li < cl.Count; li++)
+        {
+            uint idx = gLightIndices[cl.Offset + li];
+            if (idx >= gLightCount) continue;
+            LightGpu lt = gLights[idx];
+            if (lt.PositionType.w < 0.5) continue;
+
+            float3 toL   = lt.PositionType.xyz - i.PositionWS.xyz;
+            float  dist  = length(toL);
+            if (dist < 1e-4) continue;
+            float3 L     = toL / dist;
+            float  range = max(0.001, lt.ColorRange.w);
+            // Physically based inverse-square falloff with smooth cutoff
+            float  atten = 1.0 / max(dist * dist, 0.01);
+            atten *= saturate(1.0 - (dist / range) * (dist / range));
+            atten *= atten;
+
+            if (lt.PositionType.w > 1.5) // spot
+            {
+                float3 sd  = normalize(lt.DirectionSpot.xyz);
+                float  ca  = dot(sd, -L);
+                float  sc  = lt.DirectionSpot.w;
+                atten *= smoothstep(sc - 0.05, sc + 0.05, ca);
+            }
+
+            float NdotL = saturate(dot(N, L));
+            if (NdotL < 1e-5 || atten < 1e-5) continue;
+
+            float3 H    = normalize(V + L);
+            float3 F    = FresnelSchlick(saturate(dot(V, H)), F0);
+            float  D    = DistGGX(saturate(dot(N, H)), a);
+            float  G    = GeoSmith(NdotV, NdotL, k);
+            float3 spec = D * G * F / max(4.0 * NdotV * NdotL, 1e-5);
+            float3 kd   = (1.0 - F) * (1.0 - metallic);
+            Lo += (kd * albedo / PI + spec) * lt.ColorRange.rgb * NdotL * atten;
+        }
+    }
+
+    // ---- IBL ambient (Environment + SSAO) ----
+    float2 screenUV = (i.PositionCS.xy / i.PositionCS.w) * 0.5 + 0.5;
+    // float  ao       = gAO.SampleLevel(gLinearSampler, screenUV, 0).r * occlusion;
+    float  ao       = 1.0 * occlusion; // AO temporarily disabled due to pipeline issues
+    float3 ibl      = (IBLDiffuse(N, albedo, metallic) + IBLSpecular(N, V, roughness, F0)) * ao;
+
+    float3 color    = Lo + ibl;
+
+    // ---- Exposure + ACES tonemap + gamma ----
+    color *= 1.0; // unit exposure
+    color  = TonemapACES(color);
+    color  = pow(max(color, 0.0), 1.0 / 2.2);
+
+    return float4(color, 1.0);
+}
+
+""";
+
+            var fwdVsReq = new ShaderCompileRequest(new HlslShaderSource(forwardSrc, "VSMain", ShaderStage.Vertex), ShaderBinaryFormat.SpirV, "ViewportForward_VS");
+            var fwdPsReq = new ShaderCompileRequest(new HlslShaderSource(forwardSrc, "PSMain", ShaderStage.Pixel), ShaderBinaryFormat.SpirV, "ViewportForward_PS");
+
+            ShaderCompileResult fwdVs = _shaderCompiler.Compile(fwdVsReq);
+            ShaderCompileResult fwdPs = _shaderCompiler.Compile(fwdPsReq);
+
+            if (fwdVs.Binary.Length == 0)
+                throw new InvalidOperationException($"ViewportForward VS compile failed: {fwdVs.Diagnostics}");
+            if (fwdPs.Binary.Length == 0)
+                throw new InvalidOperationException($"ViewportForward PS compile failed: {fwdPs.Diagnostics}");
+
+            _forwardVsSpirv = fwdVs.Binary;
+            _forwardPsSpirv = fwdPs.Binary;
+        }
+
         if (_aoCsSpirv == null)
         {
             string aoSrc = """
 cbuffer Globals : register(b0)
 {
     float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
     float4x4 gView;
     float4x4 gLightViewProjection0;
     float4x4 gLightViewProjection1;
@@ -4445,6 +5757,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
 cbuffer Globals : register(b0)
 {
     float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
     float4x4 gView;
     float4x4 gLightViewProjection0;
     float4x4 gLightViewProjection1;
@@ -4527,10 +5840,11 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
 
         if (_aoBlurVertSpirv == null)
         {
-            string blurVertSrc = """
+string blurVertSrc = """
 cbuffer Globals : register(b0)
 {
     float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
     float4x4 gView;
     float4x4 gLightViewProjection0;
     float4x4 gLightViewProjection1;
@@ -4617,6 +5931,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
 cbuffer Globals : register(b0)
 {
     float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
     float4x4 gView;
     float4x4 gLightViewProjection0;
     float4x4 gLightViewProjection1;
@@ -4631,9 +5946,10 @@ cbuffer Globals : register(b0)
     float4 gClusterParams;
     float4 gClusterZParams;
     uint gLightCount;
-    float3 _pad1;       // cameraRight (world)
-    uint gFeatureFlags; // directionalCount
-    float3 _pad0;       // cameraUp (world)
+    float3 _pad1;
+    uint gFeatureFlags;
+    float3 _pad0;
+    float4 gCameraPosition;
 };
 
 struct LightGpu
@@ -4802,6 +6118,844 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
                 throw new InvalidOperationException($"ViewportRenderer ClusterCull CS compile failed: {r.Diagnostics}");
             _clusterCullCsSpirv = r.Binary;
         }
+
+        if (_deferredLightingCsSpirv == null)
+        {
+            string deferredSrc = """
+cbuffer Globals : register(b0)
+{
+    float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
+    float4x4 gView;
+    float4x4 gLightViewProjection0;
+    float4x4 gLightViewProjection1;
+    float4x4 gLightViewProjection2;
+    float4x4 gLightViewProjection3;
+    float4 gCascadeSplits;
+    float4 gLightDirection;
+    float4 gShadowParams;
+    float4 gShadowControl;
+    float4 gShadowControl2;
+    float4 gScreenParams;
+    float4 gClusterParams;
+    float4 gClusterZParams;
+    uint gLightCount;
+    float3 _pad1;
+    uint gFeatureFlags;
+    float3 _pad0;
+    float4 gCameraPosition;
+};
+
+// Bindings match _deferredDescriptorSetLayout:
+//  0=Globals  1=GBufNormal  2=GBufAlbedo  3=GBufPBR
+//  4=Lights   5=Clusters    6=LightIdx
+//  7=ShadowMap 8=SpotShadow 9=RawSampler 10=PointShadow
+//  11=AO  12=LinearSampler  13=ColorOut(RW)  14=Depth
+//  15=CmpSampler  16=SpotMatrices  17=PointMatrices
+
+struct LightGpu   { float4 PositionType; float4 DirectionSpot; float4 ColorRange; float4 Shadow; };
+struct ClusterGpu { uint Offset; uint Count; };
+struct ShadowMatGpu { float4x4 ViewProjection; };
+
+[[vk::binding(1,  0)]] Texture2D<float4>              gGBufferNormal;
+[[vk::binding(2,  0)]] Texture2D<float4>              gGBufferAlbedo;
+[[vk::binding(3,  0)]] Texture2D<float4>              gGBufferPbr;
+[[vk::binding(4,  0)]] StructuredBuffer<LightGpu>     gLights;
+[[vk::binding(5,  0)]] StructuredBuffer<ClusterGpu>   gClusters;
+[[vk::binding(6,  0)]] StructuredBuffer<uint>          gLightIndices;
+[[vk::binding(7,  0)]] Texture2DArray<float>           gShadowMap;
+[[vk::binding(8,  0)]] Texture2DArray<float>           gSpotShadowMap;
+[[vk::binding(9,  0)]] SamplerState                   gShadowRawSampler;
+[[vk::binding(10, 0)]] Texture2DArray<float>           gPointShadowMap;
+[[vk::binding(11, 0)]] Texture2D<float>               gAO;
+[[vk::binding(12, 0)]] SamplerState                   gLinearSampler;
+[[vk::binding(13, 0)]] RWTexture2D<float4>            gColorOut;
+[[vk::binding(14, 0)]] Texture2D<float>               gDepth;
+[[vk::binding(15, 0)]] SamplerComparisonState         gShadowCmpSampler;
+[[vk::binding(16, 0)]] StructuredBuffer<ShadowMatGpu> gSpotShadowMatrices;
+[[vk::binding(17, 0)]] StructuredBuffer<ShadowMatGpu> gPointShadowMatrices;
+
+// ---- PBR helpers ----
+static const float PI = 3.14159265;
+
+float3 F_Schlick(float cosT, float3 F0)
+{
+    float t = 1.0 - cosT; float t5 = t*t*t*t*t;
+    return F0 + (1.0 - F0) * t5;
+}
+float3 F_SchlickR(float cosT, float3 F0, float r)
+{
+    float t = 1.0 - cosT; float t5 = t*t*t*t*t;
+    float3 mx = max(float3(1.0-r,1.0-r,1.0-r), F0);
+    return F0 + (mx - F0) * t5;
+}
+float D_GGX(float NdotH, float a)
+{
+    float a2 = a*a; float d = NdotH*NdotH*(a2-1.0)+1.0;
+    return a2 / max(PI*d*d, 1e-6);
+}
+float G_Smith(float NdotV, float NdotL, float k)
+{
+    float gv = NdotV / max(NdotV*(1.0-k)+k, 1e-6);
+    float gl = NdotL / max(NdotL*(1.0-k)+k, 1e-6);
+    return gv * gl;
+}
+float3 TonemapACES(float3 x)
+{
+    float3 a = x*(2.51*x+0.03); float3 b = x*(2.43*x+0.59)+0.14;
+    return saturate(a/b);
+}
+float3 EnvSky(float3 dir)
+{
+    float t = saturate(dir.y*0.5+0.5);
+    float3 zen = float3(0.05,0.07,0.13);
+    float3 hor = float3(0.20,0.22,0.26);
+    float3 gnd = float3(0.06,0.055,0.05);
+    float3 sky = lerp(hor, zen, smoothstep(0.30,1.0,t));
+    return lerp(gnd, sky, smoothstep(0.0,0.05,t));
+}
+float3 IBLDiff(float3 N, float3 alb, float m)
+{ return (1.0-m)*alb*EnvSky(N); }
+float3 IBLSpec(float3 N, float3 V, float r, float3 F0)
+{
+    float3 R = reflect(-V,N);
+    float3 pre = EnvSky(R)*(1.0-r*0.6);
+    float NdotV = saturate(dot(N,V));
+    float4 c0 = float4(-1.0,-0.0275,-0.572, 0.022);
+    float4 c1 = float4( 1.0, 0.0425, 1.04, -0.04);
+    float4 rr = r*c0+c1;
+    float a004 = min(rr.x*rr.x, exp2(-9.28*NdotV))*rr.x+rr.y;
+    float2 brdf = float2(-1.04*a004+rr.z, 1.04*a004+rr.w);
+    float3 F = F_SchlickR(NdotV, F0, r);
+    return pre*(F*brdf.x + brdf.y);
+}
+
+// ---- Reconstruct world position from depth buffer ----
+// Computes the inverse of ViewProjection on-the-fly using adjugate method.
+// We store gView (4x4) and gViewProjection (4x4). InvVP = InvP * InvV.
+// Simpler: use the clip->world formula directly via a 4x4 inverse.
+float3 ReconstructWorldPos(uint2 pixel, float depth, uint w, uint h)
+{
+    float2 uv  = (float2(pixel) + 0.5) / float2(w, h);
+    float2 ndc = uv * 2.0 - 1.0;
+    // Vulkan NDC: y is flipped compared to OpenGL
+    // ndc.y = -ndc.y;  // Uncomment if geometry appears upside-down
+
+    // Build clip-space position (reverse-Z: near=1, far=0)
+    float4 clipPos = float4(ndc.x, ndc.y, depth, 1.0);
+
+    // Unproject using InvViewProjection.
+    // We compute it column-by-column using the cofactor expansion (Cramer's rule).
+    // For simplicity, we store the inverse columns as dot products of the matrix rows.
+    // This is the standard clip->world unproject used in Unreal/Unity deferred passes.
+    float4x4 VP = gViewProjection;
+
+    // Compute inverse of VP via the adjugate method (works for any invertible 4x4)
+    // Build cofactor matrix
+    float4x4 adj;
+    // Row 0
+    adj[0][0] =  (VP[1][1]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[1][2]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) + VP[1][3]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]));
+    adj[0][1] = -(VP[0][1]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[0][2]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) + VP[0][3]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]));
+    adj[0][2] =  (VP[0][1]*(VP[1][2]*VP[3][3]-VP[1][3]*VP[3][2]) - VP[0][2]*(VP[1][1]*VP[3][3]-VP[1][3]*VP[3][1]) + VP[0][3]*(VP[1][1]*VP[3][2]-VP[1][2]*VP[3][1]));
+    adj[0][3] = -(VP[0][1]*(VP[1][2]*VP[2][3]-VP[1][3]*VP[2][2]) - VP[0][2]*(VP[1][1]*VP[2][3]-VP[1][3]*VP[2][1]) + VP[0][3]*(VP[1][1]*VP[2][2]-VP[1][2]*VP[2][1]));
+    // Row 1
+    adj[1][0] = -(VP[1][0]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[1][2]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[1][3]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]));
+    adj[1][1] =  (VP[0][0]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[0][2]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[0][3]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]));
+    adj[1][2] = -(VP[0][0]*(VP[1][2]*VP[3][3]-VP[1][3]*VP[3][2]) - VP[0][2]*(VP[1][0]*VP[3][3]-VP[1][3]*VP[3][0]) + VP[0][3]*(VP[1][0]*VP[3][2]-VP[1][2]*VP[3][0]));
+    adj[1][3] =  (VP[0][0]*(VP[1][2]*VP[2][3]-VP[1][3]*VP[2][2]) - VP[0][2]*(VP[1][0]*VP[2][3]-VP[1][3]*VP[2][0]) + VP[0][3]*(VP[1][0]*VP[2][2]-VP[1][2]*VP[2][0]));
+    // Row 2
+    adj[2][0] =  (VP[1][0]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) - VP[1][1]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[1][3]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[2][1] = -(VP[0][0]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) - VP[0][1]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[0][3]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[2][2] =  (VP[0][0]*(VP[1][1]*VP[3][3]-VP[1][3]*VP[3][1]) - VP[0][1]*(VP[1][0]*VP[3][3]-VP[1][3]*VP[3][0]) + VP[0][3]*(VP[1][0]*VP[3][1]-VP[1][1]*VP[3][0]));
+    adj[2][3] = -(VP[0][0]*(VP[1][1]*VP[2][3]-VP[1][3]*VP[2][1]) - VP[0][1]*(VP[1][0]*VP[2][3]-VP[1][3]*VP[2][0]) + VP[0][3]*(VP[1][0]*VP[2][1]-VP[1][1]*VP[2][0]));
+    // Row 3
+    adj[3][0] = -(VP[1][0]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]) - VP[1][1]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]) + VP[1][2]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[3][1] =  (VP[0][0]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]) - VP[0][1]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]) + VP[0][2]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[3][2] = -(VP[0][0]*(VP[1][1]*VP[3][2]-VP[1][2]*VP[3][1]) - VP[0][1]*(VP[1][0]*VP[3][2]-VP[1][2]*VP[3][0]) + VP[0][2]*(VP[1][0]*VP[3][1]-VP[1][1]*VP[3][0]));
+    adj[3][3] =  (VP[0][0]*(VP[1][1]*VP[2][2]-VP[1][2]*VP[2][1]) - VP[0][1]*(VP[1][0]*VP[2][2]-VP[1][2]*VP[2][0]) + VP[0][2]*(VP[1][0]*VP[2][1]-VP[1][1]*VP[2][0]));
+
+    float det = VP[0][0]*adj[0][0] + VP[0][1]*adj[1][0] + VP[0][2]*adj[2][0] + VP[0][3]*adj[3][0];
+    float4x4 invVP = (1.0/det) * adj;
+
+    float4 worldH = mul(invVP, clipPos);
+    return worldH.xyz / worldH.w;
+}
+
+// ---- Shadow ----
+float ShadowCascade(float4 posWS, float3 N, uint cas)
+{
+    float4x4 lvp = (cas==0u)?gLightViewProjection0:(cas==1u)?gLightViewProjection1:(cas==2u)?gLightViewProjection2:gLightViewProjection3;
+    float4 sc = mul(lvp, posWS);
+    float  w  = max(sc.w, 1e-6);
+    float2 uv = sc.xy/w*0.5+0.5;
+    float  d  = sc.z/w;
+    if (any(uv<0.0)||any(uv>1.0)) return 1.0;
+    float3 L = normalize(-gLightDirection.xyz);
+    float bias = max(0.001, 0.005*(1.0-saturate(dot(N,L))));
+    d = saturate(d-bias);
+    float texel = gShadowParams.w;
+    float sum = 0.0;
+    [unroll] for(int y=-2;y<=2;y++) [unroll] for(int x=-2;x<=2;x++)
+        sum += gShadowMap.SampleCmpLevelZero(gShadowCmpSampler, float3(uv+float2(x,y)*texel,(float)cas), d);
+    return sum/25.0;
+}
+float SampleShadow(float4 posWS, float3 N)
+{
+    float4 vp = mul(gView, posWS);
+    float  vd = -vp.z;
+    uint cas = 0u;
+    cas = (vd > gCascadeSplits.x) ? 1u : cas;
+    cas = (vd > gCascadeSplits.y) ? 2u : cas;
+    cas = (vd > gCascadeSplits.z) ? 3u : cas;
+    float s = ShadowCascade(posWS, N, cas);
+    if (cas < 3u) {
+        float sp  = (cas==0u)?gCascadeSplits.x:(cas==1u)?gCascadeSplits.y:gCascadeSplits.z;
+        float pr  = (cas==0u)?gShadowControl2.x:(cas==1u)?gCascadeSplits.x:gCascadeSplits.y;
+        float rng = max(sp-pr, 1e-3);
+        float alpha = saturate((vd - (sp - rng*0.1)) / (rng*0.1));
+        if (alpha > 0.001) s = lerp(s, ShadowCascade(posWS,N,cas+1u), alpha);
+    }
+    return s;
+}
+
+// ---- Cluster index ----
+uint ClusterIdx(float4 posWS, float2 pixelCS, uint w, uint h)
+{
+    uint cx = (uint)max(1.0, gClusterParams.x);
+    uint cy = (uint)max(1.0, gClusterParams.y);
+    uint cz = (uint)max(1.0, gClusterParams.z);
+    float ts = max(1.0, gClusterParams.w);
+    uint tx = (uint)clamp(floor(pixelCS.x/ts), 0.0, (float)(cx-1));
+    uint ty = (uint)clamp(floor(pixelCS.y/ts), 0.0, (float)(cy-1));
+    float4 vp = mul(gView, posWS);
+    float vd = max(-vp.z, 0.001);
+    float zn = (log2(vd)-gClusterZParams.x)*gClusterZParams.y;
+    uint sl = (uint)clamp(floor(zn*(float)cz), 0.0, (float)(cz-1));
+    return (sl*cy+ty)*cx+tx;
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID)
+{
+    uint w = (uint)gScreenParams.x;
+    uint h = (uint)gScreenParams.y;
+    if (dtid.x >= w || dtid.y >= h) return;
+
+    float4 gbN = gGBufferNormal.Load(int3(dtid.xy, 0));
+    float4 gbA = gGBufferAlbedo.Load(int3(dtid.xy, 0));
+    float4 gbP = gGBufferPbr.Load(int3(dtid.xy, 0));
+    float  depth = gDepth.Load(int3(dtid.xy, 0));
+
+    // Debug: visualize G-buffer data
+    // To debug what's in the G-buffer, uncomment ONE of these:
+    // gColorOut[dtid.xy] = float4(gbA.rgb, 1.0); return;  // Raw albedo
+    // gColorOut[dtid.xy] = float4(gbN.rgb, 1.0); return;  // Raw normal (encoded)
+    // gColorOut[dtid.xy] = float4(gbP.r, gbP.g, gbP.b, 1.0); return;  // Metal/Rough/Occ
+    // gColorOut[dtid.xy] = float4(depth, depth, depth, 1.0); return;  // Depth
+
+    // Sky background (depth = 0 in reverse-Z means far)
+    if (depth <= 1e-6)
+    {
+        float2 uv2  = (float2(dtid.xy)+0.5)/float2(w,h);
+        float2 ndc2 = uv2*2.0-1.0;
+        // approximate sky direction from NDC (ignore projection for sky)
+        float3 skyDir = normalize(float3(ndc2.x, -ndc2.y, -1.0));
+        float3 skyCol = EnvSky(skyDir);
+        gColorOut[dtid.xy] = float4(skyCol, 1.0);
+        return;
+    }
+
+    // Reconstruct world position from depth
+    float3 posWS3 = ReconstructWorldPos(dtid.xy, depth, w, h);
+    float4 posWS  = float4(posWS3, 1.0);
+
+    float3 N      = normalize(gbN.rgb * 2.0 - 1.0);
+    float3 albedo = gbA.rgb;
+    float  metal  = gbP.r;
+    float  rough  = max(0.04, gbP.g);
+    float  occ    = gbP.b;
+
+    float3 camWS  = gCameraPosition.xyz;
+    float3 V      = normalize(camWS - posWS3);
+    float  NdotV  = saturate(dot(N, V));
+
+    float3 F0 = lerp(0.16*0.5*0.5 * float3(1,1,1), albedo, metal);
+    float  a  = rough * rough;
+    float  k  = (rough+1.0)*(rough+1.0)/8.0;
+
+    float3 Lo = 0.0;
+
+    // ---- Directional sun ----
+    {
+        float3 L    = normalize(-gLightDirection.xyz);
+        float NdotL = saturate(dot(N, L));
+        if (NdotL > 0.0)
+        {
+            float shadow = (gShadowParams.x > 0.5) ? SampleShadow(posWS, N) : 1.0;
+            shadow = lerp(1.0, shadow, gShadowParams.y);
+            float3 H = normalize(V+L);
+            float3 F = F_Schlick(saturate(dot(V,H)), F0);
+            float  D = D_GGX(saturate(dot(N,H)), a);
+            float  G = G_Smith(NdotV, NdotL, k);
+            float3 spec = D*G*F / max(4.0*NdotV*NdotL, 1e-5);
+            float3 kd = (1.0-F)*(1.0-metal);
+            float3 sun = float3(10.0, 9.8, 9.2);
+            Lo += (kd*albedo/PI + spec)*sun*NdotL*shadow;
+        }
+    }
+
+    // ---- Clustered lights ----
+    {
+        float2 pixCS = float2(dtid.xy);
+        uint ci = ClusterIdx(posWS, pixCS, w, h);
+        ClusterGpu cl = gClusters[ci];
+        [loop] for (uint li = 0; li < min(cl.Count, 64u); li++)
+        {
+            uint idx = gLightIndices[cl.Offset+li];
+            if (idx >= gLightCount) continue;
+            LightGpu lt = gLights[idx];
+            if (lt.PositionType.w < 0.5) continue;
+            float3 toL  = lt.PositionType.xyz - posWS3;
+            float  dist = length(toL);
+            if (dist < 1e-4) continue;
+            float3 L    = toL/dist;
+            float  range= max(0.001, lt.ColorRange.w);
+            float  att  = 1.0/max(dist*dist, 0.01);
+            att *= saturate(1.0-(dist/range)*(dist/range));
+            att *= att;
+            if (lt.PositionType.w > 1.5) {
+                float3 sd = normalize(lt.DirectionSpot.xyz);
+                float ca = dot(sd, -L);
+                float sc = lt.DirectionSpot.w;
+                att *= smoothstep(sc-0.05, sc+0.05, ca);
+            }
+            float NdotL = saturate(dot(N,L));
+            if (NdotL < 1e-5 || att < 1e-5) continue;
+            float3 H = normalize(V+L);
+            float3 F = F_Schlick(saturate(dot(V,H)), F0);
+            float  D = D_GGX(saturate(dot(N,H)), a);
+            float  G = G_Smith(NdotV, NdotL, k);
+            float3 spec = D*G*F / max(4.0*NdotV*NdotL, 1e-5);
+            float3 kd = (1.0-F)*(1.0-metal);
+            Lo += (kd*albedo/PI + spec)*lt.ColorRange.rgb*NdotL*att;
+        }
+    }
+
+    // ---- IBL ambient ----
+    float2 screenUV = (float2(dtid.xy)+0.5)/float2(w,h);
+    // float  ao = gAO.SampleLevel(gLinearSampler, screenUV, 0).r * occ;
+    float  ao = 1.0 * occ; // AO temporarily disabled due to pipeline issues
+    float3 ibl = (IBLDiff(N,albedo,metal) + IBLSpec(N,V,rough,F0)) * ao;
+
+    float3 color = Lo + ibl;
+    color = TonemapACES(color);
+    color = pow(max(color, 0.0), 1.0/2.2);
+    gColorOut[dtid.xy] = float4(color, 1.0);
+}
+""";
+
+            var req = new ShaderCompileRequest(new HlslShaderSource(deferredSrc, "CSMain", ShaderStage.Compute), ShaderBinaryFormat.SpirV, "ViewportRenderer_DeferredLighting_CS");
+            ShaderCompileResult r = _shaderCompiler.Compile(req);
+            if (r.Binary.Length == 0)
+                throw new InvalidOperationException($"ViewportRenderer DeferredLighting CS compile failed: {r.Diagnostics}");
+            _deferredLightingCsSpirv = r.Binary;
+        }
+
+        // ---- SSGI ----
+        if (_ssgiCsSpirv == null)
+        {
+            string ssgiSrc = """
+cbuffer Globals : register(b0)
+{
+    float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
+    float4x4 gView;
+    float4x4 gLightViewProjection0;
+    float4x4 gLightViewProjection1;
+    float4x4 gLightViewProjection2;
+    float4x4 gLightViewProjection3;
+    float4 gCascadeSplits;
+    float4 gLightDirection;
+    float4 gShadowParams;
+    float4 gShadowControl;
+    float4 gShadowControl2;
+    float4 gScreenParams;
+    float4 gClusterParams;
+    float4 gClusterZParams;
+    uint gLightCount;
+    float3 _pad1;
+    uint gFeatureFlags;
+    float3 _pad0;
+    float4 gCameraPosition;
+};
+
+[[vk::binding(1, 0)]] Texture2D<float4> gGBufferNormal;
+[[vk::binding(2, 0)]] Texture2D<float4> gGBufferAlbedo;
+[[vk::binding(14, 0)]] Texture2D<float>  gDepth;
+[[vk::binding(13, 0)]] RWTexture2D<float4> gColorOut;
+[[vk::binding(12, 0)]] SamplerState gLinearSampler;
+
+float3 ReconstructWS(float2 uv, float depth)
+{
+    float2 ndc = uv * 2.0 - 1.0;
+    float4 clip = float4(ndc.x, ndc.y, depth, 1.0);
+    float4x4 VP = gViewProjection;
+    float4x4 adj;
+    adj[0][0] =  (VP[1][1]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[1][2]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) + VP[1][3]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]));
+    adj[0][1] = -(VP[0][1]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[0][2]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) + VP[0][3]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]));
+    adj[0][2] =  (VP[0][1]*(VP[1][2]*VP[3][3]-VP[1][3]*VP[3][2]) - VP[0][2]*(VP[1][1]*VP[3][3]-VP[1][3]*VP[3][1]) + VP[0][3]*(VP[1][1]*VP[3][2]-VP[1][2]*VP[3][1]));
+    adj[0][3] = -(VP[0][1]*(VP[1][2]*VP[2][3]-VP[1][3]*VP[2][2]) - VP[0][2]*(VP[1][1]*VP[2][3]-VP[1][3]*VP[2][1]) + VP[0][3]*(VP[1][1]*VP[2][2]-VP[1][2]*VP[2][1]));
+    adj[1][0] = -(VP[1][0]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[1][2]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[1][3]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]));
+    adj[1][1] =  (VP[0][0]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[0][2]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[0][3]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]));
+    adj[1][2] = -(VP[0][0]*(VP[1][2]*VP[3][3]-VP[1][3]*VP[3][2]) - VP[0][2]*(VP[1][0]*VP[3][3]-VP[1][3]*VP[3][0]) + VP[0][3]*(VP[1][0]*VP[3][2]-VP[1][2]*VP[3][0]));
+    adj[1][3] =  (VP[0][0]*(VP[1][2]*VP[2][3]-VP[1][3]*VP[2][2]) - VP[0][2]*(VP[1][0]*VP[2][3]-VP[1][3]*VP[2][0]) + VP[0][3]*(VP[1][0]*VP[2][2]-VP[1][2]*VP[2][0]));
+    adj[2][0] =  (VP[1][0]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) - VP[1][1]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[1][3]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[2][1] = -(VP[0][0]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) - VP[0][1]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[0][3]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[2][2] =  (VP[0][0]*(VP[1][1]*VP[3][3]-VP[1][3]*VP[3][1]) - VP[0][1]*(VP[1][0]*VP[3][3]-VP[1][3]*VP[3][0]) + VP[0][3]*(VP[1][0]*VP[3][1]-VP[1][1]*VP[3][0]));
+    adj[2][3] = -(VP[0][0]*(VP[1][1]*VP[2][3]-VP[1][3]*VP[2][1]) - VP[0][1]*(VP[1][0]*VP[2][3]-VP[1][3]*VP[2][0]) + VP[0][3]*(VP[1][0]*VP[2][1]-VP[1][1]*VP[2][0]));
+    adj[3][0] = -(VP[1][0]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]) - VP[1][1]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]) + VP[1][2]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[3][1] =  (VP[0][0]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]) - VP[0][1]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]) + VP[0][2]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[3][2] = -(VP[0][0]*(VP[1][1]*VP[3][2]-VP[1][2]*VP[3][1]) - VP[0][1]*(VP[1][0]*VP[3][2]-VP[1][2]*VP[3][0]) + VP[0][2]*(VP[1][0]*VP[3][1]-VP[1][1]*VP[3][0]));
+    adj[3][3] =  (VP[0][0]*(VP[1][1]*VP[2][2]-VP[1][2]*VP[2][1]) - VP[0][1]*(VP[1][0]*VP[2][2]-VP[1][2]*VP[2][0]) + VP[0][2]*(VP[1][0]*VP[2][1]-VP[1][1]*VP[2][0]));
+    float det = VP[0][0]*adj[0][0]+VP[0][1]*adj[1][0]+VP[0][2]*adj[2][0]+VP[0][3]*adj[3][0];
+    float4x4 invVP = (1.0/det)*adj;
+    float4 wh = mul(invVP, clip);
+    return wh.xyz/wh.w;
+}
+
+float Hash(float2 p) { p = frac(p*float2(0.1031,0.1030)); p += dot(p, p.yx+33.33); return frac((p.x+p.y)*p.x); }
+
+float2 ProjectToUV(float3 posWS)
+{
+    float4 clip = mul(gViewProjection, float4(posWS, 1.0));
+    float2 ndc  = clip.xy / max(clip.w, 1e-5);
+    return ndc * 0.5 + 0.5;
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID)
+{
+    uint w = (uint)gScreenParams.x;
+    uint h = (uint)gScreenParams.y;
+    if (dtid.x >= w || dtid.y >= h) return;
+
+    float2 uv    = (float2(dtid.xy)+0.5)/float2(w,h);
+    float  depth = gDepth.Load(int3(dtid.xy,0));
+    if (depth <= 1e-6) return;  // Skip skybox - don't touch the color
+
+    float4 gbN = gGBufferNormal.Load(int3(dtid.xy,0));
+    float3 N   = normalize(gbN.rgb*2.0-1.0);
+    float3 P   = ReconstructWS(uv, depth);
+    float3 V   = normalize(gCameraPosition.xyz - P);
+
+    float3 gi = 0.0;
+    const int kRays = 8;
+    float noise = Hash(float2(dtid.xy) + gShadowControl2.z * 0.618);
+
+    [loop] for (int i = 0; i < kRays; i++)
+    {
+        float fi = (float(i) + noise) / float(kRays);
+        float az = fi * 6.2831853 * 2.39996323;
+        float el = asin(sqrt(frac(fi * 7.531)));
+        float3 tanX = normalize(abs(N.x) > 0.5 ? cross(N, float3(0,1,0)) : cross(N, float3(1,0,0)));
+        float3 tanY = cross(N, tanX);
+        float3 dir  = cos(el)*(cos(az)*tanX + sin(az)*tanY) + sin(el)*N;
+
+        float stepLen = 0.5 + fi * 2.0;
+        float3 sampleP = P + dir * stepLen;
+        float2 sampleUV = ProjectToUV(sampleP);
+
+        if (any(sampleUV < 0.0) || any(sampleUV > 1.0)) continue;
+
+        int2 samplePx = int2(sampleUV * float2(w, h));
+        float sDepth = gDepth.Load(int3(samplePx, 0));
+        if (sDepth <= 1e-6) continue;
+
+        float3 sPos = ReconstructWS(sampleUV, sDepth);
+        float3 sAlbedo = gGBufferAlbedo.Load(int3(samplePx, 0)).rgb;
+
+        float dist = length(sPos - P);
+        float falloff = saturate(1.0 - dist / 4.0);
+        float NdotDir = saturate(dot(N, normalize(sPos - P)));
+        gi += sAlbedo * NdotDir * falloff;
+    }
+
+    gi /= float(kRays);
+    // Add GI to existing color (blend additively)
+    float3 currentColor = gColorOut[dtid.xy].rgb;
+    gColorOut[dtid.xy] = float4(currentColor + gi * 0.5, 1.0);
+}
+""";
+            var ssgiReq = new ShaderCompileRequest(new HlslShaderSource(ssgiSrc, "CSMain", ShaderStage.Compute), ShaderBinaryFormat.SpirV, "ViewportRenderer_SSGI_CS");
+            ShaderCompileResult ssgiR = _shaderCompiler.Compile(ssgiReq);
+            if (ssgiR.Binary.Length == 0)
+                throw new InvalidOperationException($"SSGI CS compile failed: {ssgiR.Diagnostics}");
+            _ssgiCsSpirv = ssgiR.Binary;
+        }
+
+        // ---- Bloom (dual-kawase downsample) ----
+        if (_bloomDownCsSpirv == null)
+        {
+            string bloomDownSrc = """
+cbuffer Globals : register(b0)
+{
+    float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
+    float4x4 gView;
+    float4x4 gLightViewProjection0;
+    float4x4 gLightViewProjection1;
+    float4x4 gLightViewProjection2;
+    float4x4 gLightViewProjection3;
+    float4 gCascadeSplits;
+    float4 gLightDirection;
+    float4 gShadowParams;
+    float4 gShadowControl;
+    float4 gShadowControl2;
+    float4 gScreenParams;
+    float4 gClusterParams;
+    float4 gClusterZParams;
+    uint gLightCount;
+    float3 _pad1;
+    uint gFeatureFlags;
+    float3 _pad0;
+    float4 gCameraPosition;
+};
+
+[[vk::binding(13, 0)]] RWTexture2D<float4> gColorOut;
+
+float3 TonemapACES(float3 x)
+{
+    float3 a = x*(2.51*x+0.03); float3 b = x*(2.43*x+0.59)+0.14;
+    return saturate(a/b);
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID)
+{
+    uint w = (uint)gScreenParams.x;
+    uint h = (uint)gScreenParams.y;
+    if (dtid.x >= w || dtid.y >= h) return;
+
+    // Read current color directly from output texture
+    float3 currentColor = gColorOut[dtid.xy].rgb;
+    
+    // Simple box blur on bright pixels
+    float3 blurred = currentColor;
+    float weight = 1.0;
+    
+    // Sample neighbors
+    int2 offsets[8] = {
+        int2(-1, -1), int2(0, -1), int2(1, -1),
+        int2(-1,  0),              int2(1,  0),
+        int2(-1,  1), int2(0,  1), int2(1,  1)
+    };
+    
+    for (int i = 0; i < 8; i++)
+    {
+        int2 samplePos = int2(dtid.xy) + offsets[i];
+        if (samplePos.x >= 0 && samplePos.x < w && samplePos.y >= 0 && samplePos.y < h)
+        {
+            float3 neighbor = gColorOut[samplePos].rgb;
+            float lum = dot(neighbor, float3(0.2126, 0.7152, 0.0722));
+            if (lum > 0.5) // Only blur bright neighbors
+            {
+                blurred += neighbor * 0.5;
+                weight += 0.5;
+            }
+        }
+    }
+    blurred /= weight;
+    
+    // Add bloom to bright areas
+    float lum = dot(currentColor, float3(0.2126, 0.7152, 0.0722));
+    if (lum > 0.3)
+    {
+        float3 bloom = blurred * 0.2; // Bloom intensity
+        gColorOut[dtid.xy] = float4(currentColor + bloom, 1.0);
+    }
+}
+""";
+            var bloomDnReq = new ShaderCompileRequest(new HlslShaderSource(bloomDownSrc, "CSMain", ShaderStage.Compute), ShaderBinaryFormat.SpirV, "ViewportRenderer_BloomDown_CS");
+            ShaderCompileResult bdn = _shaderCompiler.Compile(bloomDnReq);
+            if (bdn.Binary.Length == 0) throw new InvalidOperationException($"Bloom down CS failed: {bdn.Diagnostics}");
+            _bloomDownCsSpirv = bdn.Binary;
+        }
+
+        // ---- SSR (Screen-Space Reflections) ----
+        if (_ssrCsSpirv == null)
+        {
+            string ssrSrc = """
+cbuffer Globals : register(b0)
+{
+    float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
+    float4x4 gView;
+    float4x4 gLightViewProjection0;
+    float4x4 gLightViewProjection1;
+    float4x4 gLightViewProjection2;
+    float4x4 gLightViewProjection3;
+    float4 gCascadeSplits;
+    float4 gLightDirection;
+    float4 gShadowParams;
+    float4 gShadowControl;
+    float4 gShadowControl2;
+    float4 gScreenParams;
+    float4 gClusterParams;
+    float4 gClusterZParams;
+    uint gLightCount;
+    float3 _pad1;
+    uint gFeatureFlags;
+    float3 _pad0;
+    float4 gCameraPosition;
+};
+
+[[vk::binding(1, 0)]] Texture2D<float4> gGBufferNormal;
+[[vk::binding(3, 0)]] Texture2D<float4> gGBufferPbr;
+[[vk::binding(14, 0)]] Texture2D<float>  gDepth;
+[[vk::binding(2, 0)]] Texture2D<float4> gGBufferAlbedo;
+[[vk::binding(13, 0)]] RWTexture2D<float4> gColorOut;
+[[vk::binding(12, 0)]] SamplerState gLinearSampler;
+
+float3 ReconstructWS(float2 uv, float depth)
+{
+    float2 ndc = uv*2.0-1.0;
+    float4 clip = float4(ndc.x, ndc.y, depth, 1.0);
+    float4x4 VP = gViewProjection;
+    float4x4 adj;
+    adj[0][0] =  (VP[1][1]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[1][2]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) + VP[1][3]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]));
+    adj[0][1] = -(VP[0][1]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[0][2]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) + VP[0][3]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]));
+    adj[0][2] =  (VP[0][1]*(VP[1][2]*VP[3][3]-VP[1][3]*VP[3][2]) - VP[0][2]*(VP[1][1]*VP[3][3]-VP[1][3]*VP[3][1]) + VP[0][3]*(VP[1][1]*VP[3][2]-VP[1][2]*VP[3][1]));
+    adj[0][3] = -(VP[0][1]*(VP[1][2]*VP[2][3]-VP[1][3]*VP[2][2]) - VP[0][2]*(VP[1][1]*VP[2][3]-VP[1][3]*VP[2][1]) + VP[0][3]*(VP[1][1]*VP[2][2]-VP[1][2]*VP[2][1]));
+    adj[1][0] = -(VP[1][0]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[1][2]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[1][3]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]));
+    adj[1][1] =  (VP[0][0]*(VP[2][2]*VP[3][3]-VP[2][3]*VP[3][2]) - VP[0][2]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[0][3]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]));
+    adj[1][2] = -(VP[0][0]*(VP[1][2]*VP[3][3]-VP[1][3]*VP[3][2]) - VP[0][2]*(VP[1][0]*VP[3][3]-VP[1][3]*VP[3][0]) + VP[0][3]*(VP[1][0]*VP[3][2]-VP[1][2]*VP[3][0]));
+    adj[1][3] =  (VP[0][0]*(VP[1][2]*VP[2][3]-VP[1][3]*VP[2][2]) - VP[0][2]*(VP[1][0]*VP[2][3]-VP[1][3]*VP[2][0]) + VP[0][3]*(VP[1][0]*VP[2][2]-VP[1][2]*VP[2][0]));
+    adj[2][0] =  (VP[1][0]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) - VP[1][1]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[1][3]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[2][1] = -(VP[0][0]*(VP[2][1]*VP[3][3]-VP[2][3]*VP[3][1]) - VP[0][1]*(VP[2][0]*VP[3][3]-VP[2][3]*VP[3][0]) + VP[0][3]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[2][2] =  (VP[0][0]*(VP[1][1]*VP[3][3]-VP[1][3]*VP[3][1]) - VP[0][1]*(VP[1][0]*VP[3][3]-VP[1][3]*VP[3][0]) + VP[0][3]*(VP[1][0]*VP[3][1]-VP[1][1]*VP[3][0]));
+    adj[2][3] = -(VP[0][0]*(VP[1][1]*VP[2][3]-VP[1][3]*VP[2][1]) - VP[0][1]*(VP[1][0]*VP[2][3]-VP[1][3]*VP[2][0]) + VP[0][3]*(VP[1][0]*VP[2][1]-VP[1][1]*VP[2][0]));
+    adj[3][0] = -(VP[1][0]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]) - VP[1][1]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]) + VP[1][2]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[3][1] =  (VP[0][0]*(VP[2][1]*VP[3][2]-VP[2][2]*VP[3][1]) - VP[0][1]*(VP[2][0]*VP[3][2]-VP[2][2]*VP[3][0]) + VP[0][2]*(VP[2][0]*VP[3][1]-VP[2][1]*VP[3][0]));
+    adj[3][2] = -(VP[0][0]*(VP[1][1]*VP[3][2]-VP[1][2]*VP[3][1]) - VP[0][1]*(VP[1][0]*VP[3][2]-VP[1][2]*VP[3][0]) + VP[0][2]*(VP[1][0]*VP[3][1]-VP[1][1]*VP[3][0]));
+    adj[3][3] =  (VP[0][0]*(VP[1][1]*VP[2][2]-VP[1][2]*VP[2][1]) - VP[0][1]*(VP[1][0]*VP[2][2]-VP[1][2]*VP[2][0]) + VP[0][2]*(VP[1][0]*VP[2][1]-VP[1][1]*VP[2][0]));
+    float det = VP[0][0]*adj[0][0]+VP[0][1]*adj[1][0]+VP[0][2]*adj[2][0]+VP[0][3]*adj[3][0];
+    float4x4 invVP = (1.0/det)*adj;
+    float4 wh = mul(invVP, clip);
+    return wh.xyz/wh.w;
+}
+
+float2 ProjectToUV(float3 posWS)
+{
+    float4 clip = mul(gViewProjection, float4(posWS, 1.0));
+    return clip.xy/max(clip.w,1e-5)*0.5+0.5;
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID)
+{
+    uint w = (uint)gScreenParams.x;
+    uint h = (uint)gScreenParams.y;
+    if (dtid.x >= w || dtid.y >= h) return;
+
+    float2 uv  = (float2(dtid.xy)+0.5)/float2(w,h);
+    float  dep = gDepth.Load(int3(dtid.xy,0));
+    if (dep <= 1e-6) return;  // Skip skybox - don't touch the color
+
+    float4 pbr = gGBufferPbr.Load(int3(dtid.xy,0));
+    float rough = pbr.g;
+    // Skip very rough surfaces (no visible reflections)
+    if (rough > 0.6) return;  // Don't touch the color
+
+    float3 N   = normalize(gGBufferNormal.Load(int3(dtid.xy,0)).rgb*2.0-1.0);
+    float3 P   = ReconstructWS(uv, dep);
+    float3 V   = normalize(gCameraPosition.xyz - P);
+    float3 R   = reflect(-V, N);
+
+    // Binary DDA ray march in screen space
+    const int kSteps = 32;
+    float stepSize = 0.3;
+    float3 hit = float4(0,0,0,0).rgb;
+    float  hitW = 0.0;
+
+    [loop] for (int s = 1; s <= kSteps; s++)
+    {
+        float3 sampleP = P + R * (stepSize * float(s));
+        float2 sUV = ProjectToUV(sampleP);
+        if (any(sUV < 0.0) || any(sUV > 1.0)) break;
+
+        float2 sPx  = sUV * float2(w, h);
+        float sDep = gDepth.Load(int3((int2)sPx, 0));
+        if (sDep <= 1e-6) continue;
+
+        float3 sPos = ReconstructWS(sUV, sDep);
+        float3 diff = sampleP - sPos;
+
+        // Intersection test: if ray is behind surface
+        if (dot(diff, diff) < (stepSize * stepSize * 4.0))
+        {
+            hit  = gGBufferAlbedo.SampleLevel(gLinearSampler, sUV, 0).rgb;
+            // Fade at screen edges
+            float2 fade = 1.0 - saturate(abs(sUV*2.0-1.0) * 3.0 - 2.0);
+            hitW = fade.x * fade.y;
+            // Fade with roughness
+            hitW *= (1.0 - rough / 0.6);
+            break;
+        }
+    }
+
+    // Add reflections to existing color (blend additively)
+    float3 currentColor = gColorOut[dtid.xy].rgb;
+    gColorOut[dtid.xy] = float4(currentColor + hit * hitW, 1.0);
+}
+""";
+            var ssrReq = new ShaderCompileRequest(new HlslShaderSource(ssrSrc, "CSMain", ShaderStage.Compute), ShaderBinaryFormat.SpirV, "ViewportRenderer_SSR_CS");
+            ShaderCompileResult ssrR = _shaderCompiler.Compile(ssrReq);
+            if (ssrR.Binary.Length == 0) throw new InvalidOperationException($"SSR CS failed: {ssrR.Diagnostics}");
+            _ssrCsSpirv = ssrR.Binary;
+        }
+
+        // ---- Vignette ----
+        if (_vignetteCsSpirv == null)
+        {
+            string vignetteSrc = """
+cbuffer Globals : register(b0)
+{
+    float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
+    float4x4 gView;
+    float4x4 gLightViewProjection0;
+    float4x4 gLightViewProjection1;
+    float4x4 gLightViewProjection2;
+    float4x4 gLightViewProjection3;
+    float4 gCascadeSplits;
+    float4 gLightDirection;
+    float4 gShadowParams;
+    float4 gShadowControl;
+    float4 gShadowControl2;
+    float4 gScreenParams;
+    float4 gClusterParams;
+    float4 gClusterZParams;
+    uint gLightCount;
+    float3 _pad1;
+    uint gFeatureFlags;
+    float3 _pad0;
+    float4 gCameraPosition;
+    float4 gCameraVelocity;
+};
+
+[[vk::binding(13, 0)]] RWTexture2D<float4> gColorOut;
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID)
+{
+    uint w = (uint)gScreenParams.x;
+    uint h = (uint)gScreenParams.y;
+    if (dtid.x >= w || dtid.y >= h) return;
+    
+    float2 uv = (float2(dtid.xy) + 0.5) / float2(w, h);
+    float3 color = gColorOut[dtid.xy].rgb;
+    
+    // Vignette parameters (packed in gShadowControl2)
+    float intensity = gShadowControl2.x;      // Default: 0.5
+    float radius = gShadowControl2.y;         // Default: 0.75
+    float smoothness = gShadowControl2.z;     // Default: 0.5
+    
+    // Calculate distance from center (0,0 to 1,1)
+    float2 center = float2(0.5, 0.5);
+    float dist = length((uv - center) * 2.0); // -1 to 1 range
+    
+    // Vignette mask
+    float vignette = 1.0 - smoothstep(radius - smoothness * 0.5, radius + smoothness * 0.5, dist);
+    vignette = lerp(1.0, vignette, intensity);
+    
+    gColorOut[dtid.xy] = float4(color * vignette, 1.0);
+}
+""";
+            var vigReq = new ShaderCompileRequest(new HlslShaderSource(vignetteSrc, "CSMain", ShaderStage.Compute), ShaderBinaryFormat.SpirV, "ViewportRenderer_Vignette_CS");
+            ShaderCompileResult vigR = _shaderCompiler.Compile(vigReq);
+            if (vigR.Binary.Length == 0) throw new InvalidOperationException($"Vignette CS failed: {vigR.Diagnostics}");
+            _vignetteCsSpirv = vigR.Binary;
+        }
+
+        // ---- Motion Vectors generation ----
+        if (_motionVectorsCsSpirv == null)
+        {
+            string motionVectorsSrc = """
+cbuffer Globals : register(b0)
+{
+    float4x4 gViewProjection;
+    float4x4 gPrevViewProjection;
+    float4x4 gView;
+    float4x4 gLightViewProjection0;
+    float4x4 gLightViewProjection1;
+    float4x4 gLightViewProjection2;
+    float4x4 gLightViewProjection3;
+    float4 gCascadeSplits;
+    float4 gLightDirection;
+    float4 gShadowParams;
+    float4 gShadowControl;
+    float4 gShadowControl2;
+    float4 gScreenParams;
+    float4 gClusterParams;
+    float4 gClusterZParams;
+    uint gLightCount;
+    float3 _pad1;
+    uint gFeatureFlags;
+    float3 _pad0;
+    float4 gCameraPosition;
+};
+
+[[vk::binding(14, 0)]] Texture2D<float> gDepth;
+[[vk::binding(15, 0)]] RWTexture2D<float2> gMotionVectors;
+
+float3 ReconstructWorldPos(float2 uv, float depth)
+{
+    float2 ndc = uv * 2.0 - 1.0;
+    float4 clipPos = float4(ndc.x, ndc.y, depth, 1.0);
+    
+    // Inverse view projection
+    float4x4 invVP = gViewProjection;
+    // Simplified inversion - assumes orthographic or specific projection
+    float4 worldPos = mul(invVP, clipPos);
+    return worldPos.xyz / worldPos.w;
+}
+
+[numthreads(8, 8, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID)
+{
+    uint w = (uint)gScreenParams.x;
+    uint h = (uint)gScreenParams.y;
+    if (dtid.x >= w || dtid.y >= h) return;
+    
+    float2 uv = (float2(dtid.xy) + 0.5) / float2(w, h);
+    float depth = gDepth.Load(int3(dtid.xy, 0));
+    
+    // Skip skybox
+    if (depth <= 1e-6)
+    {
+        gMotionVectors[dtid.xy] = float2(0, 0);
+        return;
+    }
+    
+    // Reconstruct world position
+    float2 ndc = uv * 2.0 - 1.0;
+    float4 clipPos = float4(ndc.x, ndc.y, depth, 1.0);
+    
+    // Compute previous screen position
+    float4 prevClipPos = mul(gPrevViewProjection, mul(gViewProjection, clipPos));
+    float2 prevUV = (prevClipPos.xy / prevClipPos.w) * 0.5 + 0.5;
+    
+    // Motion vector is the difference in UV space
+    float2 motion = uv - prevUV;
+    
+    gMotionVectors[dtid.xy] = motion;
+}
+""";
+            var mvReq = new ShaderCompileRequest(new HlslShaderSource(motionVectorsSrc, "CSMain", ShaderStage.Compute), ShaderBinaryFormat.SpirV, "ViewportRenderer_MotionVectors_CS");
+            ShaderCompileResult mvR = _shaderCompiler.Compile(mvReq);
+            if (mvR.Binary.Length == 0) throw new InvalidOperationException($"Motion Vectors CS failed: {mvR.Diagnostics}");
+            _motionVectorsCsSpirv = mvR.Binary;
+        }
     }
 
     private void CreatePipelineLayoutIfNeeded()
@@ -4868,12 +7022,14 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
             PName = null
         };
 
-        byte* entry = stackalloc byte[5];
-        entry[0] = (byte)'m';
-        entry[1] = (byte)'a';
-        entry[2] = (byte)'i';
-        entry[3] = (byte)'n';
-        entry[4] = 0;
+        byte* entry = stackalloc byte[7];
+        entry[0] = (byte)'C';
+        entry[1] = (byte)'S';
+        entry[2] = (byte)'M';
+        entry[3] = (byte)'a';
+        entry[4] = (byte)'i';
+        entry[5] = (byte)'n';
+        entry[6] = 0;
         stage.PName = entry;
 
         ComputePipelineCreateInfo ci = new()
@@ -4885,6 +7041,151 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
 
         if (_vk.CreateComputePipelines(_device, default, 1, &ci, null, out _aoPipeline) != Result.Success)
             throw new InvalidOperationException("vkCreateComputePipelines(AO) failed.");
+    }
+
+    private void EnsureDeferredLightingPipeline()
+    {
+        if (_deferredLightingPipeline.Handle != 0)
+            return;
+
+        CompileShadersIfNeeded();
+        EnsureDescriptorResources();
+
+        if (_deferredLightingCsSpirv == null)
+            throw new InvalidOperationException("Deferred lighting compute shader not compiled.");
+
+        if (_deferredLightingCsModule.Handle == 0)
+            _deferredLightingCsModule = CreateShaderModule(_deferredLightingCsSpirv);
+
+        if (_deferredDescriptorSetLayout.Handle == 0)
+        {
+            // Deferred descriptor set layout (set 0):
+            //  0 = UniformBuffer  (Globals)
+            //  1 = SampledImage   (GBuffer Normal)
+            //  2 = SampledImage   (GBuffer Albedo)
+            //  3 = SampledImage   (GBuffer PBR)
+            //  4 = StorageBuffer  (Lights)
+            //  5 = StorageBuffer  (Clusters)
+            //  6 = StorageBuffer  (LightIndices)
+            //  7 = SampledImage   (Shadow map array)
+            //  8 = SampledImage   (Spot shadow map)
+            //  9 = Sampler        (Shadow raw sampler)
+            // 10 = SampledImage   (Point shadow map)
+            // 11 = SampledImage   (AO blur)
+            // 12 = Sampler        (Linear sampler)
+            // 13 = StorageImage   (Color output)
+            // 14 = SampledImage   (Depth)
+            // 15 = SamplerComparison (Shadow comparison sampler)
+            // 16 = StorageBuffer  (SpotShadow matrices)
+            // 17 = StorageBuffer  (PointShadow matrices)
+            DescriptorSetLayoutBinding* bindings = stackalloc DescriptorSetLayoutBinding[18];
+            bindings[0]  = new DescriptorSetLayoutBinding(0,  DescriptorType.UniformBuffer,        1, ShaderStageFlags.ComputeBit);
+            bindings[1]  = new DescriptorSetLayoutBinding(1,  DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[2]  = new DescriptorSetLayoutBinding(2,  DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[3]  = new DescriptorSetLayoutBinding(3,  DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[4]  = new DescriptorSetLayoutBinding(4,  DescriptorType.StorageBuffer,        1, ShaderStageFlags.ComputeBit);
+            bindings[5]  = new DescriptorSetLayoutBinding(5,  DescriptorType.StorageBuffer,        1, ShaderStageFlags.ComputeBit);
+            bindings[6]  = new DescriptorSetLayoutBinding(6,  DescriptorType.StorageBuffer,        1, ShaderStageFlags.ComputeBit);
+            bindings[7]  = new DescriptorSetLayoutBinding(7,  DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[8]  = new DescriptorSetLayoutBinding(8,  DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[9]  = new DescriptorSetLayoutBinding(9,  DescriptorType.Sampler,              1, ShaderStageFlags.ComputeBit);
+            bindings[10] = new DescriptorSetLayoutBinding(10, DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[11] = new DescriptorSetLayoutBinding(11, DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[12] = new DescriptorSetLayoutBinding(12, DescriptorType.Sampler,              1, ShaderStageFlags.ComputeBit);
+            bindings[13] = new DescriptorSetLayoutBinding(13, DescriptorType.StorageImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[14] = new DescriptorSetLayoutBinding(14, DescriptorType.SampledImage,         1, ShaderStageFlags.ComputeBit);
+            bindings[15] = new DescriptorSetLayoutBinding(15, DescriptorType.Sampler,              1, ShaderStageFlags.ComputeBit);
+            bindings[16] = new DescriptorSetLayoutBinding(16, DescriptorType.StorageBuffer,        1, ShaderStageFlags.ComputeBit);
+            bindings[17] = new DescriptorSetLayoutBinding(17, DescriptorType.StorageBuffer,        1, ShaderStageFlags.ComputeBit);
+
+            DescriptorSetLayoutCreateInfo info = new()
+            {
+                SType = StructureType.DescriptorSetLayoutCreateInfo,
+                BindingCount = 18,
+                PBindings = bindings
+            };
+
+            if (_vk.CreateDescriptorSetLayout(_device, &info, null, out _deferredDescriptorSetLayout) != Result.Success)
+                throw new InvalidOperationException("vkCreateDescriptorSetLayout(deferred) failed.");
+        }
+
+        if (_deferredDescriptorPool.Handle == 0)
+        {
+            DescriptorPoolSize* sizes = stackalloc DescriptorPoolSize[5];
+            sizes[0] = new DescriptorPoolSize(DescriptorType.UniformBuffer, 1);
+            sizes[1] = new DescriptorPoolSize(DescriptorType.SampledImage, 10);
+            sizes[2] = new DescriptorPoolSize(DescriptorType.Sampler, 3);
+            sizes[3] = new DescriptorPoolSize(DescriptorType.StorageBuffer, 5);
+            sizes[4] = new DescriptorPoolSize(DescriptorType.StorageImage, 1);
+
+            DescriptorPoolCreateInfo info = new()
+            {
+                SType = StructureType.DescriptorPoolCreateInfo,
+                PoolSizeCount = 5,
+                PPoolSizes = sizes,
+                MaxSets = 1
+            };
+
+            if (_vk.CreateDescriptorPool(_device, &info, null, out _deferredDescriptorPool) != Result.Success)
+                throw new InvalidOperationException("vkCreateDescriptorPool(deferred) failed.");
+        }
+
+        if (_deferredDescriptorSet.Handle == 0)
+        {
+            DescriptorSetLayout sl = _deferredDescriptorSetLayout;
+            DescriptorSetAllocateInfo info = new()
+            {
+                SType = StructureType.DescriptorSetAllocateInfo,
+                DescriptorPool = _deferredDescriptorPool,
+                DescriptorSetCount = 1,
+                PSetLayouts = &sl
+            };
+            if (_vk.AllocateDescriptorSets(_device, &info, out _deferredDescriptorSet) != Result.Success)
+                throw new InvalidOperationException("vkAllocateDescriptorSets(deferred) failed.");
+        }
+
+        if (_deferredLightingPipelineLayout.Handle == 0)
+        {
+            DescriptorSetLayout setLayout = _deferredDescriptorSetLayout;
+            PipelineLayoutCreateInfo pli = new()
+            {
+                SType = StructureType.PipelineLayoutCreateInfo,
+                SetLayoutCount = 1,
+                PSetLayouts = &setLayout,
+                PushConstantRangeCount = 0,
+                PPushConstantRanges = null
+            };
+            if (_vk.CreatePipelineLayout(_device, &pli, null, out _deferredLightingPipelineLayout) != Result.Success)
+                throw new InvalidOperationException("vkCreatePipelineLayout(deferred) failed.");
+        }
+
+        PipelineShaderStageCreateInfo stage = new()
+        {
+            SType = StructureType.PipelineShaderStageCreateInfo,
+            Stage = ShaderStageFlags.ComputeBit,
+            Module = _deferredLightingCsModule,
+            PName = null
+        };
+
+        byte* entry = stackalloc byte[7];
+        entry[0] = (byte)'C';
+        entry[1] = (byte)'S';
+        entry[2] = (byte)'M';
+        entry[3] = (byte)'a';
+        entry[4] = (byte)'i';
+        entry[5] = (byte)'n';
+        entry[6] = 0;
+        stage.PName = entry;
+
+        ComputePipelineCreateInfo ci = new()
+        {
+            SType = StructureType.ComputePipelineCreateInfo,
+            Stage = stage,
+            Layout = _deferredLightingPipelineLayout
+        };
+
+        if (_vk.CreateComputePipelines(_device, default, 1, &ci, null, out _deferredLightingPipeline) != Result.Success)
+            throw new InvalidOperationException("vkCreateComputePipelines(deferred lighting) failed.");
     }
 
     private void EnsureAoBlurPipelines()
@@ -4906,54 +7207,51 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
         if (_aoBlurVertCsModule.Handle == 0)
             _aoBlurVertCsModule = CreateShaderModule(_aoBlurVertSpirv);
 
-        byte* entry = stackalloc byte[5];
-        entry[0] = (byte)'m';
-        entry[1] = (byte)'a';
-        entry[2] = (byte)'i';
-        entry[3] = (byte)'n';
-        entry[4] = 0;
-
-        if (_aoBlurHorzPipeline.Handle == 0)
+        PipelineShaderStageCreateInfo stageH = new()
         {
-            PipelineShaderStageCreateInfo stageH = new()
-            {
-                SType = StructureType.PipelineShaderStageCreateInfo,
-                Stage = ShaderStageFlags.ComputeBit,
-                Module = _aoBlurHorzCsModule,
-                PName = entry
-            };
+            SType = StructureType.PipelineShaderStageCreateInfo,
+            Stage = ShaderStageFlags.ComputeBit,
+            Module = _aoBlurHorzCsModule,
+            PName = null
+        };
+        byte* entry = stackalloc byte[7];
+        entry[0] = (byte)'C';
+        entry[1] = (byte)'S';
+        entry[2] = (byte)'M';
+        entry[3] = (byte)'a';
+        entry[4] = (byte)'i';
+        entry[5] = (byte)'n';
+        entry[6] = 0;
+        stageH.PName = entry;
 
-            ComputePipelineCreateInfo ciH = new()
-            {
-                SType = StructureType.ComputePipelineCreateInfo,
-                Stage = stageH,
-                Layout = _aoPipelineLayout
-            };
-
-            if (_vk.CreateComputePipelines(_device, default, 1, &ciH, null, out _aoBlurHorzPipeline) != Result.Success)
-                throw new InvalidOperationException("vkCreateComputePipelines(AO blur H) failed.");
-        }
-
-        if (_aoBlurVertPipeline.Handle == 0)
+        ComputePipelineCreateInfo ciH = new()
         {
-            PipelineShaderStageCreateInfo stageV = new()
-            {
-                SType = StructureType.PipelineShaderStageCreateInfo,
-                Stage = ShaderStageFlags.ComputeBit,
-                Module = _aoBlurVertCsModule,
-                PName = entry
-            };
+            SType = StructureType.ComputePipelineCreateInfo,
+            Stage = stageH,
+            Layout = _aoPipelineLayout
+        };
 
-            ComputePipelineCreateInfo ciV = new()
-            {
-                SType = StructureType.ComputePipelineCreateInfo,
-                Stage = stageV,
-                Layout = _aoPipelineLayout
-            };
+        if (_vk.CreateComputePipelines(_device, default, 1, &ciH, null, out _aoBlurHorzPipeline) != Result.Success)
+            throw new InvalidOperationException("vkCreateComputePipelines(AO blur H) failed.");
 
-            if (_vk.CreateComputePipelines(_device, default, 1, &ciV, null, out _aoBlurVertPipeline) != Result.Success)
+        PipelineShaderStageCreateInfo stageV = new()
+        {
+            SType = StructureType.PipelineShaderStageCreateInfo,
+            Stage = ShaderStageFlags.ComputeBit,
+            Module = _aoBlurVertCsModule,
+            PName = null
+        };
+        stageV.PName = entry;
+
+        ComputePipelineCreateInfo ciV = new()
+        {
+            SType = StructureType.ComputePipelineCreateInfo,
+            Stage = stageV,
+            Layout = _aoPipelineLayout
+        };
+
+        if (_vk.CreateComputePipelines(_device, default, 1, &ciV, null, out _aoBlurVertPipeline) != Result.Success)
                 throw new InvalidOperationException("vkCreateComputePipelines(AO blur V) failed.");
-        }
     }
 
     private void EnsureClusterCullPipeline()
@@ -4961,7 +7259,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
         if (_clusterCullPipeline.Handle != 0)
             return;
 
-        EnsureAoPipeline(); // creates descriptor set layout + shared compute pipeline layout
+        EnsureAoPipeline();
 
         CompileShadersIfNeeded();
         EnsureDescriptorResources();
@@ -4980,12 +7278,14 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
             PName = null
         };
 
-        byte* entry = stackalloc byte[5];
-        entry[0] = (byte)'m';
-        entry[1] = (byte)'a';
-        entry[2] = (byte)'i';
-        entry[3] = (byte)'n';
-        entry[4] = 0;
+        byte* entry = stackalloc byte[7];
+        entry[0] = (byte)'C';
+        entry[1] = (byte)'S';
+        entry[2] = (byte)'M';
+        entry[3] = (byte)'a';
+        entry[4] = (byte)'i';
+        entry[5] = (byte)'n';
+        entry[6] = 0;
         stage.PName = entry;
 
         ComputePipelineCreateInfo ci = new()
@@ -5603,8 +7903,14 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
         for (int i = 0; i < _shadowLayerViews.Length; i++)
             hasAllLayerViews &= _shadowLayerViews[i].Handle != 0;
 
-        if (_shadowImage.Handle != 0 && _shadowView.Handle != 0 && _shadowSampler.Handle != 0 && _shadowSamplerRaw.Handle != 0 && hasAllLayerViews)
+        // Check if size changed - if so, force recreation
+        bool sizeChanged = (_currentShadowImageWidth != _shadowMapSize) || (_currentShadowImageHeight != _shadowMapSize);
+        
+        if (!sizeChanged && _shadowImage.Handle != 0 && _shadowView.Handle != 0 && _shadowSampler.Handle != 0 && _shadowSamplerRaw.Handle != 0 && hasAllLayerViews)
             return;
+
+        if (sizeChanged)
+            
 
         DestroyShadowPlaceholderResources();
 
@@ -5638,6 +7944,11 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
         if (_vk.AllocateMemory(_device, &alloc, null, out _shadowMemory) != Result.Success)
             throw new InvalidOperationException("vkAllocateMemory(shadow) failed.");
         _vk.BindImageMemory(_device, _shadowImage, _shadowMemory, 0);
+
+        // Track current shadow image size
+        _currentShadowImageWidth = _shadowMapSize;
+        _currentShadowImageHeight = _shadowMapSize;
+        
 
         // Full image view (array, all layers)
         ImageViewCreateInfo viewInfo = new()
@@ -5710,8 +8021,8 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
     {
         CreateShaderModulesIfNeeded();
 
-        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("main");
-        var entry2 = Silk.NET.Core.Native.SilkMarshal.StringToPtr("main");
+        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("VSMain");
+        var entry2 = Silk.NET.Core.Native.SilkMarshal.StringToPtr("PSMain");
         try
         {
             PipelineShaderStageCreateInfo* stages = stackalloc PipelineShaderStageCreateInfo[2];
@@ -5759,8 +8070,8 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
             {
                 SType = StructureType.PipelineRasterizationStateCreateInfo,
                 PolygonMode = PolygonMode.Fill,
-                CullMode = CullModeFlags.BackBit,
-                FrontFace = FrontFace.CounterClockwise,
+                CullMode = CullModeFlags.None,
+                FrontFace = FrontFace.Clockwise,
                 LineWidth = 1.0f
             };
 
@@ -5774,7 +8085,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
             {
                 SType = StructureType.PipelineDepthStencilStateCreateInfo,
                 DepthTestEnable = true,
-                DepthWriteEnable = false,
+                DepthWriteEnable = true,
                 DepthCompareOp = CompareOp.GreaterOrEqual
             };
 
@@ -5835,7 +8146,7 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
     {
         CreateShaderModulesIfNeeded();
 
-        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("main");
+        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("VSMain");
         try
         {
             PipelineShaderStageCreateInfo* stages = stackalloc PipelineShaderStageCreateInfo[1];
@@ -5878,12 +8189,12 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
                 ScissorCount = 1
             };
 
-            PipelineRasterizationStateCreateInfo rs = new()
+PipelineRasterizationStateCreateInfo rs = new()
             {
                 SType = StructureType.PipelineRasterizationStateCreateInfo,
                 PolygonMode = PolygonMode.Fill,
-                CullMode = CullModeFlags.BackBit,
-                FrontFace = FrontFace.CounterClockwise,
+                CullMode = CullModeFlags.None,
+                FrontFace = FrontFace.Clockwise,
                 LineWidth = 1.0f
             };
 
@@ -6152,8 +8463,8 @@ float4 PSMain(VSOut input) : SV_Target
         CreateGizmoShaderModulesIfNeeded();
         CreatePipelineLayoutIfNeeded();
 
-        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("main");
-        var entry2 = Silk.NET.Core.Native.SilkMarshal.StringToPtr("main");
+        var entry = Silk.NET.Core.Native.SilkMarshal.StringToPtr("VSMain");
+        var entry2 = Silk.NET.Core.Native.SilkMarshal.StringToPtr("PSMain");
         try
         {
             PipelineShaderStageCreateInfo* stages = stackalloc PipelineShaderStageCreateInfo[2];
@@ -6196,9 +8507,9 @@ float4 PSMain(VSOut input) : SV_Target
             PipelineRasterizationStateCreateInfo rs = new()
             {
                 SType = StructureType.PipelineRasterizationStateCreateInfo,
-                PolygonMode = PolygonMode.Fill,
+PolygonMode = PolygonMode.Fill,
                 CullMode = CullModeFlags.None,
-                FrontFace = FrontFace.CounterClockwise,
+                FrontFace = FrontFace.Clockwise,
                 LineWidth = 1.0f
             };
 
@@ -6736,33 +9047,54 @@ float4 PSMain(VSOut input) : SV_Target
         AccessFlags srcAccess = 0;
         AccessFlags dstAccess = 0;
         PipelineStageFlags srcStage = PipelineStageFlags.TopOfPipeBit;
-        PipelineStageFlags dstStage = PipelineStageFlags.TopOfPipeBit;
+        PipelineStageFlags dstStage = PipelineStageFlags.BottomOfPipeBit;
 
-        if (_colorLayout == ImageLayout.ShaderReadOnlyOptimal)
+        switch (_colorLayout)
         {
-            srcAccess = AccessFlags.ShaderReadBit;
-            srcStage = PipelineStageFlags.FragmentShaderBit;
-        }
-        else if (_colorLayout == ImageLayout.ColorAttachmentOptimal)
-        {
-            srcAccess = AccessFlags.ColorAttachmentWriteBit;
-            srcStage = PipelineStageFlags.ColorAttachmentOutputBit;
-        }
-        else if (_colorLayout == ImageLayout.Undefined)
-        {
-            srcAccess = 0;
-            srcStage = PipelineStageFlags.TopOfPipeBit;
+            case ImageLayout.ShaderReadOnlyOptimal:
+                srcAccess = AccessFlags.ShaderReadBit;
+                srcStage  = PipelineStageFlags.FragmentShaderBit | PipelineStageFlags.ComputeShaderBit;
+                break;
+            case ImageLayout.ColorAttachmentOptimal:
+                srcAccess = AccessFlags.ColorAttachmentWriteBit;
+                srcStage  = PipelineStageFlags.ColorAttachmentOutputBit;
+                break;
+            case ImageLayout.General:
+                srcAccess = AccessFlags.ShaderWriteBit | AccessFlags.ShaderReadBit;
+                srcStage  = PipelineStageFlags.ComputeShaderBit;
+                break;
+            case ImageLayout.TransferSrcOptimal:
+                srcAccess = AccessFlags.TransferReadBit;
+                srcStage  = PipelineStageFlags.TransferBit;
+                break;
+            case ImageLayout.TransferDstOptimal:
+                srcAccess = AccessFlags.TransferWriteBit;
+                srcStage  = PipelineStageFlags.TransferBit;
+                break;
         }
 
-        if (newLayout == ImageLayout.ColorAttachmentOptimal)
+        switch (newLayout)
         {
-            dstAccess = AccessFlags.ColorAttachmentWriteBit;
-            dstStage = PipelineStageFlags.ColorAttachmentOutputBit;
-        }
-        else if (newLayout == ImageLayout.ShaderReadOnlyOptimal)
-        {
-            dstAccess = AccessFlags.ShaderReadBit;
-            dstStage = PipelineStageFlags.FragmentShaderBit;
+            case ImageLayout.ColorAttachmentOptimal:
+                dstAccess = AccessFlags.ColorAttachmentWriteBit;
+                dstStage  = PipelineStageFlags.ColorAttachmentOutputBit;
+                break;
+            case ImageLayout.ShaderReadOnlyOptimal:
+                dstAccess = AccessFlags.ShaderReadBit;
+                dstStage  = PipelineStageFlags.FragmentShaderBit | PipelineStageFlags.ComputeShaderBit;
+                break;
+            case ImageLayout.General:
+                dstAccess = AccessFlags.ShaderWriteBit | AccessFlags.ShaderReadBit;
+                dstStage  = PipelineStageFlags.ComputeShaderBit;
+                break;
+            case ImageLayout.TransferSrcOptimal:
+                dstAccess = AccessFlags.TransferReadBit;
+                dstStage  = PipelineStageFlags.TransferBit;
+                break;
+            case ImageLayout.TransferDstOptimal:
+                dstAccess = AccessFlags.TransferWriteBit;
+                dstStage  = PipelineStageFlags.TransferBit;
+                break;
         }
 
         ImageMemoryBarrier barrier = new()
@@ -7028,5 +9360,77 @@ float4 PSMain(VSOut input) : SV_Target
 
         _vk.CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, null, 0, null, 1, &barrier);
         _taaHistoryLayout = newLayout;
+    }
+
+    private void TransitionGBufferNormal(CommandBuffer cmd, ImageLayout newLayout)
+    {
+        if (_gbufferNormalLayout == newLayout) return;
+        TransitionGBufferImage(cmd, ref _gbufferNormalLayout, _gbufferNormalImage, newLayout);
+    }
+
+    private void TransitionGBufferAlbedo(CommandBuffer cmd, ImageLayout newLayout)
+    {
+        if (_gbufferAlbedoLayout == newLayout) return;
+        TransitionGBufferImage(cmd, ref _gbufferAlbedoLayout, _gbufferAlbedoImage, newLayout);
+    }
+
+    private void TransitionGBufferPbr(CommandBuffer cmd, ImageLayout newLayout)
+    {
+        if (_gbufferPbrLayout == newLayout) return;
+        TransitionGBufferImage(cmd, ref _gbufferPbrLayout, _gbufferPbrImage, newLayout);
+    }
+
+    private void TransitionGBufferImage(CommandBuffer cmd, ref ImageLayout currentLayout, Image image, ImageLayout newLayout)
+    {
+        AccessFlags srcAccess = 0, dstAccess = 0;
+        PipelineStageFlags srcStage = PipelineStageFlags.TopOfPipeBit, dstStage = PipelineStageFlags.TopOfPipeBit;
+
+        if (currentLayout == ImageLayout.ColorAttachmentOptimal)
+        {
+            srcAccess = AccessFlags.ColorAttachmentWriteBit;
+            srcStage = PipelineStageFlags.ColorAttachmentOutputBit;
+        }
+        else if (currentLayout == ImageLayout.ShaderReadOnlyOptimal)
+        {
+            srcAccess = AccessFlags.ShaderReadBit;
+            srcStage = PipelineStageFlags.FragmentShaderBit | PipelineStageFlags.ComputeShaderBit;
+        }
+        else if (currentLayout == ImageLayout.Undefined)
+        {
+            srcAccess = 0;
+            srcStage = PipelineStageFlags.TopOfPipeBit;
+        }
+
+        if (newLayout == ImageLayout.ColorAttachmentOptimal)
+        {
+            dstAccess = AccessFlags.ColorAttachmentWriteBit;
+            dstStage = PipelineStageFlags.ColorAttachmentOutputBit;
+        }
+        else if (newLayout == ImageLayout.ShaderReadOnlyOptimal)
+        {
+            dstAccess = AccessFlags.ShaderReadBit;
+            dstStage = PipelineStageFlags.FragmentShaderBit | PipelineStageFlags.ComputeShaderBit;
+        }
+        else if (newLayout == ImageLayout.General)
+        {
+            dstAccess = AccessFlags.ShaderWriteBit;
+            dstStage = PipelineStageFlags.ComputeShaderBit;
+        }
+
+        ImageMemoryBarrier barrier = new()
+        {
+            SType = StructureType.ImageMemoryBarrier,
+            SrcAccessMask = srcAccess,
+            DstAccessMask = dstAccess,
+            OldLayout = currentLayout,
+            NewLayout = newLayout,
+            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+            Image = image,
+            SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1)
+        };
+
+        _vk.CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, null, 0, null, 1, &barrier);
+        currentLayout = newLayout;
     }
 }

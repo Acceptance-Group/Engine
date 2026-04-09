@@ -218,6 +218,19 @@ public struct Matrix4 : IEquatable<Matrix4>
         );
     }
 
+    // Vulkan-correct orthographic: Z maps to [0,1] (not [-1,1] like OpenGL).
+    // Use for shadow maps rendered with LessOrEqual depth compare.
+    public static Matrix4 CreateOrthographicVulkan(float width, float height, float nearPlane, float farPlane)
+    {
+        float range = farPlane - nearPlane;
+        return new Matrix4(
+            2.0f / width, 0, 0, 0,
+            0, 2.0f / height, 0, 0,
+            0, 0, -1.0f / range, -nearPlane / range,
+            0, 0, 0, 1
+        );
+    }
+
     public static Matrix4 CreateOrthographicReversedZ(float width, float height, float nearPlane, float farPlane)
     {
         float range = farPlane - nearPlane;

@@ -157,6 +157,7 @@ public sealed class EditorApplication : IDisposable
             _imguiRenderer.EnsureInitialized();
 
             _viewportRenderer = new VulkanViewportRenderer(_vkDevice.GetContext());
+            RayTracingSettings.HardwareAvailable = _vkDevice.RayTracingAvailable;
 
             _vkDevice.SetPreRenderCallback(frame =>
             {

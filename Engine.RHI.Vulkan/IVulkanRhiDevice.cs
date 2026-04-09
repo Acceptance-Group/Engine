@@ -11,6 +11,7 @@ public interface IVulkanRhiDevice
     void EnqueueAfterFrame(Action action);
     void EnqueueAfterFrame(Action action, uint framesFromNow);
     void RenderFrame();
+    bool RayTracingAvailable { get; }
 }
 
 public readonly record struct VulkanDeviceContext(
